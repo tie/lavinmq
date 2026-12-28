@@ -1,17 +1,19 @@
 require "uri"
 require "./constants"
 require "./link"
+require "../amqp_client_tls"
 
 module LavinMQ
   module Federation
     class Upstream
       @q_links = Hash(String, QueueLink).new
+      @client_tls = AMQPClientTLS.new
       @ex_links = Hash(String, ExchangeLink).new
       @queue : String?
       @exchange : String?
       @expires : Int64?
       @msg_ttl : Int64?
-      getter name, log, vhost, type, consumer_tag
+      getter name, log, vhost, type, consumer_tag, client_tls
       property uri, prefetch, reconnect_delay, ack_mode, exchange,
         max_hops, expires, msg_ttl, queue
 
@@ -54,6 +56,7 @@ module LavinMQ
       protected def clear_links
         @q_links = Hash(String, QueueLink).new
         @ex_links = Hash(String, ExchangeLink).new
+        @client_tls = AMQPClientTLS.new
       end
 
       # delete x-federation-upstream exchange on upstream

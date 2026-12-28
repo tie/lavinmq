@@ -1,4 +1,5 @@
 require "amqp-client"
+require "../amqp_client_tls"
 require "./source"
 
 module LavinMQ
@@ -6,6 +7,7 @@ module LavinMQ
     class AMQPSource < Source
       Log = LavinMQ::Log.for "amqp_source"
       @conn : ::AMQP::Client::Connection?
+      @client_tls = AMQPClientTLS.new
       @ch : ::AMQP::Client::Channel?
       @q : NamedTuple(queue_name: String, message_count: UInt32, consumer_count: UInt32)?
 
@@ -76,7 +78,7 @@ module LavinMQ
         if c = @conn
           c.close
         end
-        @conn = ::AMQP::Client.new(@uris.sample).connect
+        @conn = @client_tls.client(@uris.sample).connect
         open_channel
       end
 

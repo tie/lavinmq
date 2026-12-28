@@ -1,10 +1,12 @@
 require "amqp-client"
+require "../amqp_client_tls"
 require "./destination"
 
 module LavinMQ
   module Shovel
     class AMQPDestination < Destination
       @conn : ::AMQP::Client::Connection?
+      @client_tls = AMQPClientTLS.new
       @ch : ::AMQP::Client::Channel?
 
       def initialize(@name : String, @uri : URI, @queue : String?, @exchange : String? = nil,
@@ -34,7 +36,7 @@ module LavinMQ
         if c = @conn
           c.close
         end
-        conn = ::AMQP::Client.new(@uri).connect
+        conn = @client_tls.client(@uri).connect
         @conn = conn
         @ch = ch = conn.channel
         if q = @queue

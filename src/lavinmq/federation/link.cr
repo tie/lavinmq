@@ -186,7 +186,7 @@ module LavinMQ
           params["product"] = "LavinMQ"
           params["product_version"] = LavinMQ::VERSION.to_s
           upstream_uri.query = params.to_s
-          ::AMQP::Client.start(upstream_uri) do |upstream_connection|
+          @upstream.client_tls.start(upstream_uri) do |upstream_connection|
             # The link may have been stopped while connecting, when there was
             # no connection for stop to close. Don't set it up then.
             next if stop_link?
@@ -450,7 +450,7 @@ module LavinMQ
           params["product"] = "LavinMQ"
           params["product_version"] = LavinMQ::VERSION.to_s
           upstream_uri.query = params.to_s
-          ::AMQP::Client.start(upstream_uri) do |c|
+          @upstream.client_tls.start(upstream_uri) do |c|
             ch = c.channel
             ch.queue_delete(@upstream_q)
             ch.exchange_delete(@upstream_q)
