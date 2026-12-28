@@ -9,6 +9,7 @@ module LavinMQ
       @conn : ::AMQP::Client::Connection?
       @ch : ::AMQP::Client::Channel?
       @prefetch = 0_u16
+      @session_lock = Mutex.new
 
       def initialize(@uri : URI, name : String)
         super(name)
@@ -29,10 +30,12 @@ module LavinMQ
       end
 
       def close : Nil
-        @conn.try &.close(no_wait: false)
-      rescue ::AMQP::Client::Error | IO::Error
-      ensure
-        @ch = nil
+        @session_lock.synchronize do
+          @conn.try &.close(no_wait: false)
+        rescue ::AMQP::Client::Error | IO::Error
+        ensure
+          @ch = nil
+        end
       end
 
       def closed? : Bool
@@ -102,6 +105,28 @@ module LavinMQ
       rescue ::AMQP::Client::Error | IO::Error
       end
 
+      def reset_channel : Nil
+        @session_lock.synchronize do
+          begin
+            @ch.try &.close
+          rescue ::AMQP::Client::Error | IO::Error
+          end
+          begin
+            if (conn = @conn) && !conn.closed?
+              ch = conn.channel
+              ch.prefetch(@prefetch) unless @prefetch.zero?
+              @ch = ch
+            else
+              @ch = nil
+            end
+          rescue ::AMQP::Client::Error | IO::Error
+            @ch = nil
+          ensure
+            next_generation
+          end
+        end
+      end
+
       def ack(delivery_tag : UInt64, multiple = false) : Nil
         ch = @ch || return
         return if ch.closed?
@@ -138,10 +163,13 @@ module LavinMQ
         begin
           yield ch
         rescue ex : ::AMQP::Client::Channel::ClosedException
-          conn = @conn
-          raise translate(ex) if conn.nil? || conn.closed?
-          @ch = new_ch = conn.channel
-          new_ch.prefetch(@prefetch) unless @prefetch.zero?
+          @session_lock.synchronize do
+            conn = @conn
+            if !conn.nil? && !conn.closed? && @ch.same?(ch)
+              @ch = new_ch = conn.channel
+              new_ch.prefetch(@prefetch) unless @prefetch.zero?
+            end
+          end
           raise translate(ex)
         rescue ex : ::AMQP::Client::Connection::ClosedException
           raise ClosedError.new(ex.message, cause: ex)

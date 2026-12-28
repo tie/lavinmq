@@ -1462,4 +1462,147 @@ describe LavinMQ::Federation do
       end
     end
   end
+
+  describe "bidirectional queue federation" do
+    it "does not bounce messages between remote brokers while consumers are saturated" do
+      with_amqp_server do |s|
+        va = s.vhosts.create("a")
+        vb = s.vhosts.create("b")
+        s.users.create("fed", "fed")
+        s.users.add_permission("fed", "a", /.*/, /.*/, /.*/)
+        s.users.add_permission("fed", "b", /.*/, /.*/, /.*/)
+        url_a = URI.parse(s.amqp_server.url).tap { |u| u.user = "fed"; u.password = "fed"; u.path = "/a" }.to_s
+        url_b = URI.parse(s.amqp_server.url).tap { |u| u.user = "fed"; u.password = "fed"; u.path = "/b" }.to_s
+
+        va.upstreams.create_upstream("from-b", JSON.parse(%({"uri": "#{url_b}", "prefetch-count": 1, "ack-mode": "on-confirm"})))
+        vb.upstreams.create_upstream("from-a", JSON.parse(%({"uri": "#{url_a}", "prefetch-count": 1, "ack-mode": "on-confirm"})))
+
+        va.declare_queue("q", true, false)
+        vb.declare_queue("q", true, false)
+        va.add_policy("fed", "^q$", "queues", {"federation-upstream" => JSON::Any.new("from-b")} of String => JSON::Any, 0_i8)
+        vb.add_policy("fed", "^q$", "queues", {"federation-upstream" => JSON::Any.new("from-a")} of String => JSON::Any, 0_i8)
+
+        got_a = Channel(AMQP::Client::DeliverMessage).new(10)
+        got_b = Channel(AMQP::Client::DeliverMessage).new(10)
+
+        with_channel(s, vhost: "a") do |cha|
+          with_channel(s, vhost: "b") do |chb|
+            cha.prefetch(1)
+            chb.prefetch(1)
+            qa = cha.queue("q", passive: true)
+            qb = chb.queue("q", passive: true)
+
+            qa.subscribe(no_ack: false) { |m| got_a.send(m) }
+            qb.subscribe(no_ack: false) { |m| got_b.send(m) }
+
+            wait_for { va.queue("q").consumer_count == 2 && vb.queue("q").consumer_count == 2 }
+
+            qa.publish_confirm("m1")
+            qb.publish_confirm("m2")
+            m1 = got_a.receive
+            m2 = got_b.receive
+
+            qa.publish_confirm("m3")
+            wait_for { va.queue("q").consumer_count == 1 || vb.queue("q").publish_count >= 10 }
+            va.queue("q").consumer_count.should eq 1
+            vb.queue("q").publish_count.should eq 1
+
+            m1.ack
+            m3 = got_a.receive
+            hops = m3.properties.headers.try(&.["x-received-from"]?).try(&.as?(Array(AMQ::Protocol::Field))).try(&.size) || 0
+            m3.ack
+            m2.ack
+
+            hops.should eq 0
+          end
+        end
+      end
+    end
+
+    it "does not bounce messages between local vhosts while consumers are saturated" do
+      with_amqp_server do |s|
+        va = s.vhosts.create("a")
+        vb = s.vhosts.create("b")
+        va.upstreams.create_upstream("from-b", JSON.parse(%({"uri": "amqp:///b", "prefetch-count": 1, "ack-mode": "on-confirm"})))
+        vb.upstreams.create_upstream("from-a", JSON.parse(%({"uri": "amqp:///a", "prefetch-count": 1, "ack-mode": "on-confirm"})))
+
+        va.declare_queue("q", true, false)
+        vb.declare_queue("q", true, false)
+        va.add_policy("fed", "^q$", "queues", {"federation-upstream" => JSON::Any.new("from-b")} of String => JSON::Any, 0_i8)
+        vb.add_policy("fed", "^q$", "queues", {"federation-upstream" => JSON::Any.new("from-a")} of String => JSON::Any, 0_i8)
+
+        got_a = Channel(AMQP::Client::DeliverMessage).new(10)
+        got_b = Channel(AMQP::Client::DeliverMessage).new(10)
+
+        with_channel(s, vhost: "a") do |cha|
+          with_channel(s, vhost: "b") do |chb|
+            cha.prefetch(1)
+            chb.prefetch(1)
+            qa = cha.queue("q", passive: true)
+            qb = chb.queue("q", passive: true)
+
+            qa.subscribe(no_ack: false) { |m| got_a.send(m) }
+            qb.subscribe(no_ack: false) { |m| got_b.send(m) }
+
+            wait_for { va.queue("q").consumer_count == 2 && vb.queue("q").consumer_count == 2 }
+
+            qa.publish_confirm("m1")
+            qb.publish_confirm("m2")
+            m1 = got_a.receive
+            m2 = got_b.receive
+
+            qa.publish_confirm("m3")
+            wait_for { va.queue("q").consumer_count == 1 || vb.queue("q").publish_count >= 10 }
+            va.queue("q").consumer_count.should eq 1
+            vb.queue("q").publish_count.should eq 1
+
+            m1.ack
+            m3 = got_a.receive
+            hops = m3.properties.headers.try(&.["x-received-from"]?).try(&.as?(Array(AMQ::Protocol::Field))).try(&.size) || 0
+            m3.ack
+            m2.ack
+
+            hops.should eq 0
+          end
+        end
+      end
+    end
+
+    it "does not activate reverse link when only a federation link is consuming" do
+      with_amqp_server do |s|
+        va = s.vhosts.create("a")
+        vb = s.vhosts.create("b")
+        up_a = va.upstreams.create_upstream("from-b", JSON.parse(%({"uri": "amqp:///b", "prefetch-count": 1, "ack-mode": "on-confirm"})))
+        up_b = vb.upstreams.create_upstream("from-a", JSON.parse(%({"uri": "amqp:///a", "prefetch-count": 1, "ack-mode": "on-confirm"})))
+
+        va.declare_queue("q", true, false)
+        vb.declare_queue("q", true, false)
+        va.add_policy("fed", "^q$", "queues", {"federation-upstream" => JSON::Any.new("from-b")} of String => JSON::Any, 0_i8)
+        vb.add_policy("fed", "^q$", "queues", {"federation-upstream" => JSON::Any.new("from-a")} of String => JSON::Any, 0_i8)
+
+        got_a = Channel(AMQP::Client::DeliverMessage).new(10)
+        with_channel(s, vhost: "a") do |cha|
+          cha.prefetch(1)
+          qa = cha.queue("q", passive: true)
+          qa.subscribe(no_ack: false) { |m| got_a.send(m) }
+
+          wait_for { up_a.links.first?.try(&.state.running?) == true }
+          wait_for { up_b.links.first?.try(&.state.running?) == true }
+          wait_for { vb.queue("q").consumer_count == 1 }
+          # Reverse link on b must NOT subscribe to a:q because b has no local consumers
+          va.queue("q").consumer_count.should eq 1
+          vb.queue("q").local_consumers_empty?.should be_true
+
+          qa.publish_confirm("m1")
+          qa.publish_confirm("m2")
+          m1 = got_a.receive
+          m1.ack
+          m2 = got_a.receive
+          hops = m2.properties.headers.try(&.["x-received-from"]?).try(&.as?(Array(AMQ::Protocol::Field))).try(&.size) || 0
+          m2.ack
+          hops.should eq 0
+        end
+      end
+    end
+  end
 end

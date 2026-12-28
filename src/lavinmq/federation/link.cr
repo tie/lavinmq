@@ -219,9 +219,10 @@ module LavinMQ
 
         # Set by the consumer watcher when it ends a consume round because the
         # downstream queue has no consumers left
-        @round_ended = false
-        CONFIRM_TIMEOUT  = 5.seconds
-        CAPACITY_RECHECK = 100.milliseconds
+        @round_ended = Atomic(Bool).new(false)
+        CONFIRM_TIMEOUT     = 5.seconds
+        CAPACITY_RECHECK    = 100.milliseconds
+        FEDERATION_PRIORITY = -1_i32
 
         def initialize(@upstream : Upstream, @federated_q : AMQP::Queue, @upstream_q : String)
           super(@upstream)
@@ -248,6 +249,7 @@ module LavinMQ
               @upstream_session.close
               return unless wait_for_consumers
             end
+            return unless wait_for_capacity
             # The consumer watch closed the session to end the last round,
             # even if a consumer came back before the check above
             open_upstream if @upstream_session.closed?
@@ -265,18 +267,18 @@ module LavinMQ
         end
 
         private def has_consumers? : Bool
-          !@federated_q.consumers_empty?
+          !@federated_q.local_consumers_empty?
         rescue ::Channel::ClosedError
           false
         end
 
-        # Waits until the downstream queue has consumers. Returns false if the
-        # link was stopped (or the queue closed) meanwhile.
+        # Waits until the downstream queue has local consumers (priority >= 0).
+        # Returns false if the link was stopped (or the queue closed) meanwhile.
         private def wait_for_consumers : Bool
           @log.debug { "Waiting for downstream consumers" }
           until has_consumers?
             select
-            when @federated_q.consumers_empty.when_false.receive?
+            when @federated_q.local_consumers_empty.when_false.receive?
             when @stop_signal.receive?
             end
             return false if stopping? || @federated_q.closed?
@@ -289,7 +291,7 @@ module LavinMQ
         # returns every message we hold, rather than cancelling the consumer,
         # which could leave prefetched deliveries unsettled.
         private def consume_round
-          @round_ended = false
+          @round_ended.set(false)
           done = ::Channel(Nil).new
           watch_done = ::Channel(Nil).new
           spawn(watch_consumers(done, watch_done), name: "Federation link #{@upstream.vhost.name}/#{name} consumer watch")
@@ -300,19 +302,44 @@ module LavinMQ
             "redelivered" => false,
           })
           begin
+            consume_args = AMQ::Protocol::Table.new({"x-priority" => FEDERATION_PRIORITY})
             @upstream_session.consume(@upstream_q, @upstream.consumer_tag, no_ack, false,
-              AMQ::Protocol::Table.new) do |msg|
+              consume_args) do |msg|
+              # Ignore deliveries already buffered on the client after the round ended
+              next if @round_ended.get
+              unless @federated_q.immediate_delivery?(min_priority: 0)
+                if no_ack
+                  @log.warn { "No downstream consumer ready, message lost (ack-mode no-ack)" }
+                  wait_for_capacity
+                else
+                  pause_upstream_consume
+                end
+                next
+              end
+              unless within_max_hops?(msg.properties.headers)
+                if no_ack
+                  @log.warn { "Message exceeded max-hops, dropped (ack-mode no-ack)" }
+                else
+                  @upstream_session.reject(msg.tag, requeue: true)
+                  wait(NACK_BACKOFF)
+                end
+                next
+              end
               received_from["redelivered"] = msg.redelivered
               unless federate(msg, "", @federated_q.name, received_from, immediate: true)
-                # No consumer here was ready, so the message went back
-                # upstream. Take no more until one has room; if they're all
-                # gone instead, the consumer watcher ends the round.
-                wait_for_capacity
-                @nacked.set(false) # the nack meant no consumer, waited for above
+                # No local consumer took the message. Reset the upstream channel
+                # so prefetched deliveries return upstream instead of being held
+                # unacked while we wait for a local consumer to free up.
+                @nacked.set(false)
+                if no_ack
+                  wait_for_capacity
+                else
+                  pause_upstream_consume
+                end
               end
             end
           rescue ex
-            raise ex unless @round_ended
+            raise ex unless @round_ended.get
           ensure
             done.close
             # The watch may still be waiting for confirms before it closes the
@@ -327,9 +354,9 @@ module LavinMQ
         # is done with the session.
         private def watch_consumers(done, watch_done)
           select
-          when @federated_q.consumers_empty.when_true.receive?
+          when @federated_q.local_consumers_empty.when_true.receive?
             @log.info { "Lost downstream consumers, closing upstream" }
-            @round_ended = true
+            @round_ended.set(true)
             # Messages published here but not yet confirmed would go back
             # upstream with the close, and be delivered twice
             @downstream.wait_for_confirms(CONFIRM_TIMEOUT)
@@ -340,8 +367,29 @@ module LavinMQ
           watch_done.close
         end
 
-        # Waits until a downstream consumer can take a message. Returns false if
-        # there are no consumers left or the link stopped.
+        # Ends the current consume round without closing the upstream TCP
+        # connection: settles confirmed deliveries first, then resets the
+        # upstream channel so any remaining prefetched messages return upstream.
+        private def pause_upstream_consume : Nil
+          return if @round_ended.swap(true)
+          @downstream.wait_for_confirms(CONFIRM_TIMEOUT)
+          return if stopping? || !has_consumers?
+          @upstream_session.reset_channel
+        end
+
+        private def within_max_hops?(headers : AMQ::Protocol::Table?) : Bool
+          return true unless headers
+          received = headers["x-received-from"]?.try(&.as?(Array(AMQ::Protocol::Field)))
+          return true unless received
+          visits = received.count do |entry|
+            tbl = entry.as?(AMQ::Protocol::Table)
+            tbl && tbl["uri"]? == @display_uri && tbl["queue"]? == @upstream_q
+          end
+          visits < @upstream.max_hops
+        end
+
+        # Waits until a downstream local consumer can take a message. Returns
+        # false if there are no local consumers left or the link stopped.
         #
         # Waits on what blocks each consumer, never on a signal that's already
         # ready: a consumer can have prefetch room yet not accept (flow off, or
@@ -349,11 +397,12 @@ module LavinMQ
         # has_capacity again and again would spin without yielding. A blocker
         # that nothing signals is re-checked after a timeout instead.
         private def wait_for_capacity : Bool
-          until @federated_q.immediate_delivery?
+          until @federated_q.immediate_delivery?(min_priority: 0)
             return false if stopping? || !has_consumers?
             actions = Array(::Channel::SelectAction(Nil)).new
             recheck = false
             @federated_q.consumers.each do |consumer|
+              next if consumer.priority < 0
               if signal = consumer.accepts_signal
                 actions << signal.receive_select_action
               else
@@ -361,7 +410,7 @@ module LavinMQ
               end
             end
             actions << @stop_signal.receive_select_action
-            actions << @federated_q.consumers_empty.when_true.receive_select_action
+            actions << @federated_q.local_consumers_empty.when_true.receive_select_action
             actions << timeout_select_action(CAPACITY_RECHECK) if recheck
             ::Channel.select(actions)
           end

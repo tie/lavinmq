@@ -47,6 +47,7 @@ module LavinMQ
       @closed_signal = ::Channel(Nil).new
       # True while no publish is waiting for its confirm
       @all_confirmed = BoolChannel.new(true)
+      @in_flight_confirms = 0
 
       # `origin` is the vhost the shovel or federation link belongs to; the
       # session's vhost, `vhost_name`, is looked up from it when opened.
@@ -105,10 +106,17 @@ module LavinMQ
         unconfirmed = @confirm_lock.synchronize do
           list = @unconfirmed.to_a
           @unconfirmed.clear
-          @all_confirmed.set(true)
+          @in_flight_confirms += list.size
           list
         end
-        unconfirmed.each { |(_, cb)| cb.call(false) }
+        begin
+          unconfirmed.each { |(_, cb)| cb.call(false) }
+        ensure
+          @confirm_lock.synchronize do
+            @in_flight_confirms -= unconfirmed.size
+            @all_confirmed.set(true) if @unconfirmed.empty? && @in_flight_confirms.zero?
+          end
+        end
       end
 
       private def watch_vhost(vhost, signal)
@@ -213,7 +221,8 @@ module LavinMQ
               # non-exclusive one, like the AMQP source of a remote shovel.
               LocalStreamConsumer.new(self, q, tag, no_ack, false, @prefetch, args)
             else
-              LocalConsumer.new(self, q, tag, no_ack, exclusive, @prefetch)
+              priority = args["x-priority"]?.try(&.as?(Int).try(&.to_i32)) || 0
+              LocalConsumer.new(self, q, tag, no_ack, exclusive, @prefetch, priority)
             end
           rescue ex : LavinMQ::Error::PreconditionFailed
             raise Refused.new("406 - #{ex.message}")
@@ -258,6 +267,12 @@ module LavinMQ
 
       def cancel(tag : String) : Nil
         @state_lock.synchronize { @consumers[tag]? }.try &.cancel
+      end
+
+      def reset_channel : Nil
+        return if @state_lock.synchronize { @closed }
+        close
+        open
       end
 
       # Called by a consumer for each delivery: assigns its delivery tag and,
@@ -372,11 +387,17 @@ module LavinMQ
       private def nack(seq)
         cb = @confirm_lock.synchronize do
           idx = @unconfirmed.index { |(s, _)| s == seq } || return
-          entry = @unconfirmed.delete_at(idx)
-          @all_confirmed.set(true) if @unconfirmed.empty?
-          entry[1]
+          @in_flight_confirms += 1
+          @unconfirmed.delete_at(idx)[1]
         end
-        cb.call(false)
+        begin
+          cb.call(false)
+        ensure
+          @confirm_lock.synchronize do
+            @in_flight_confirms -= 1
+            @all_confirmed.set(true) if @unconfirmed.empty? && @in_flight_confirms.zero?
+          end
+        end
       end
 
       # Called from the persister once the publishes up to `msgid` are durable
@@ -390,12 +411,18 @@ module LavinMQ
             cb = @confirm_lock.synchronize do
               first = @unconfirmed.first? || break
               break if first[0] > msgid
-              entry = @unconfirmed.shift
-              @all_confirmed.set(true) if @unconfirmed.empty?
-              entry[1]
+              @in_flight_confirms += 1
+              @unconfirmed.shift[1]
             end
             break unless cb
-            cb.call(true)
+            begin
+              cb.call(true)
+            ensure
+              @confirm_lock.synchronize do
+                @in_flight_confirms -= 1
+                @all_confirmed.set(true) if @unconfirmed.empty? && @in_flight_confirms.zero?
+              end
+            end
           end
         end
       end

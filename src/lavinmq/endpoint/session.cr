@@ -170,6 +170,7 @@ module LavinMQ
                            args : AMQ::Protocol::Table, &blk : Delivery -> Nil) : Nil
 
       abstract def cancel(tag : String) : Nil
+      abstract def reset_channel : Nil
       abstract def ack(delivery_tag : UInt64, multiple = false) : Nil
       abstract def reject(delivery_tag : UInt64, requeue : Bool) : Nil
 

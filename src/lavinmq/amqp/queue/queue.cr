@@ -150,6 +150,10 @@ module LavinMQ::AMQP
       consumers_size.zero?
     end
 
+    def local_consumers_empty? : Bool
+      @local_consumers_empty.value
+    end
+
     # BasicGet unacked accessors
 
     def basic_get_unacked_push(msg : UnackedMessage) : Nil
@@ -179,6 +183,7 @@ module LavinMQ::AMQP
     end
 
     getter consumers_empty = BoolChannel.new(true)
+    getter local_consumers_empty = BoolChannel.new(true)
     @queue_expiration_ttl_change = ::Channel(Nil).new
 
     # Idle fiber management
@@ -823,9 +828,9 @@ module LavinMQ::AMQP
       Math.min(delay, cap)
     end
 
-    def immediate_delivery?
+    def immediate_delivery?(min_priority : Int32 = Int32::MIN) : Bool
       @consumers_lock.synchronize do
-        @consumers.any? &.accepts?
+        @consumers.any? { |c| c.priority >= min_priority && c.accepts? }
       end
     end
 
@@ -965,6 +970,7 @@ module LavinMQ::AMQP
       @message_ttl_change.close
       @paused.close
       @consumers_empty.close
+      @local_consumers_empty.close
       @consumers_lock.synchronize do
         @consumers_closed = true
         @consumers.each &.cancel
@@ -1616,6 +1622,7 @@ module LavinMQ::AMQP
           @single_active_consumer = consumer if @single_active_consumer_queue
           notify_consumers_empty(false)
         end
+        update_local_consumers_empty
         sac = @single_active_consumer
         active = sac.nil? || sac == consumer
         @consumers.size
@@ -1636,6 +1643,7 @@ module LavinMQ::AMQP
         @consumer_count.set(@consumers.size, :relaxed)
         @has_priority_consumers = @consumers.any? { |c| !c.priority.zero? }
         if deleted
+          update_local_consumers_empty
           @exclusive_consumer = false if consumer.exclusive?
           @log.debug { "Removing consumer with #{consumer.unacked} unacked messages (#{@consumers.size} consumers left)" }
           if @single_active_consumer == consumer
@@ -1680,6 +1688,10 @@ module LavinMQ::AMQP
 
     private def notify_consumers_empty(is_empty)
       @consumers_empty.set(is_empty)
+    end
+
+    private def update_local_consumers_empty
+      @local_consumers_empty.set(@consumers.none? { |c| c.priority >= 0 })
     end
 
     def purge(max_count : Int = UInt32::MAX) : UInt32

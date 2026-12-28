@@ -24,9 +24,10 @@ module LavinMQ
       @handover = ::Channel(Nil).new(1)
 
       def initialize(@session : LocalSession, queue : AMQP::Queue, tag : String,
-                     no_ack : Bool, exclusive : Bool, prefetch_count : UInt16)
+                     no_ack : Bool, exclusive : Bool, prefetch_count : UInt16,
+                     priority : Int32 = 0)
         metadata = ::Log::Metadata.new(nil, {vhost: queue.vhost.name, queue: queue.name, consumer: tag})
-        super(queue, tag, no_ack, exclusive, 0, prefetch_count, true, Logger.new(Log, metadata))
+        super(queue, tag, no_ack, exclusive, priority, prefetch_count, true, Logger.new(Log, metadata))
       end
 
       # Delivers messages to the block until cancelled, or the queue is
@@ -121,7 +122,7 @@ module LavinMQ
       end
 
       # No channel-wide prefetch, flow or stats: the session has none
-      private def global_capacity : BoolChannel?
+      protected def global_capacity : BoolChannel?
       end
 
       private def global_prefetch_full? : Bool
