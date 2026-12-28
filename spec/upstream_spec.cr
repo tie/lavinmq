@@ -2385,4 +2385,42 @@ describe LavinMQ::Federation::Upstream do
       end
     end
   end
+
+  describe "upstream attribute preservation" do
+    it "preserves durable/auto_delete/quorum queue attributes and skips exclusive/internal queues under wildcard policies" do
+      with_amqp_server do |s|
+        up_vhost = s.vhosts.create("attr_up")
+        down_vhost = s.vhosts.create("attr_down")
+        url_up = URI.parse(s.amqp_server.url).tap(&.path=("/attr_up")).to_s
+        down_vhost.upstreams.create_upstream("up", JSON.parse(%({"uri": "#{url_up}"})))
+
+        # Quorum durable queue declared downstream must be declared with matching attributes upstream
+        args = AMQ::Protocol::Table.new({"x-queue-type" => "quorum", "x-message-ttl" => 60000_i64})
+        down_vhost.declare_queue("quorum_q", durable: true, auto_delete: false, arguments: args)
+        down_vhost.add_policy("fed-all", ".*", "queues",
+          {"federation-upstream" => JSON::Any.new("up")} of String => JSON::Any, 0_i8)
+
+        wait_for { up_vhost.queue?("quorum_q") != nil }
+        uq = up_vhost.queue("quorum_q")
+        uq.durable?.should be_true
+        uq.auto_delete?.should be_false
+        uq.arguments["x-queue-type"]?.should eq "quorum"
+        uq.arguments["x-message-ttl"]?.should eq 60000_i64
+
+        # Internal federation queue must NOT be federated by wildcard policy
+        down_vhost.declare_queue("internal_q", durable: true, auto_delete: false,
+          arguments: AMQ::Protocol::Table.new({"x-internal-purpose" => "federation"}))
+        down_vhost.upstreams.any? { |u| u.links.any? { |l| l.name == "internal_q" } }.should be_false
+        up_vhost.queue?("internal_q").should be_nil
+
+        # Exclusive queue must NOT be federated by wildcard policy
+        with_channel(s, vhost: "attr_down") do |ch|
+          ch.queue("excl_q", durable: false, exclusive: true, auto_delete: true)
+          ch.queue_declare("excl_q", passive: true) # synchronous barrier
+          down_vhost.upstreams.any? { |u| u.links.any? { |l| l.name == "excl_q" } }.should be_false
+          up_vhost.queue?("excl_q").should be_nil
+        end
+      end
+    end
+  end
 end

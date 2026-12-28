@@ -155,7 +155,8 @@ module LavinMQ
         private def try_passive(client, ch = nil, &)
           ch ||= client.channel
           {ch, yield(ch, true)}
-        rescue ::AMQP::Client::Channel::ClosedException
+        rescue ex : ::AMQP::Client::Channel::ClosedException
+          raise ex unless ex.message.try(&.starts_with?("404 "))
           ch = client.channel
           {ch, yield(ch, false)}
         end
@@ -293,9 +294,28 @@ module LavinMQ
           end
         end
 
+        private def upstream_queue_arguments : ::AMQP::Client::Arguments
+          args = @federated_q.arguments.clone
+          args.delete("x-internal-purpose")
+          # LavinMQ silently downgrades quorum queues with incompatible flags to
+          # classic while preserving x-queue-type; strip it so RabbitMQ won't 406.
+          if args["x-queue-type"]? == "quorum" &&
+             (!@federated_q.durable? || @federated_q.auto_delete? || args.has_key?("x-max-priority"))
+            args.delete("x-queue-type")
+          end
+          args
+        end
+
         private def setup_queue(upstream_client)
           try_passive(upstream_client) do |ch, passive|
-            ch.queue_declare(@upstream_q, passive: passive)
+            if passive
+              ch.queue_declare(@upstream_q, passive: true)
+            else
+              ch.queue_declare(@upstream_q,
+                durable: @federated_q.durable?,
+                auto_delete: @federated_q.auto_delete?,
+                args: upstream_queue_arguments)
+            end
             ::AMQP::Client::Queue.new(ch, @upstream_q)
           end
         end
@@ -463,8 +483,13 @@ module LavinMQ
 
         private def setup(upstream_client)
           ch, _ = try_passive(upstream_client) do |uch, passive|
-            uch.exchange(@upstream_exchange, type: @federated_ex.type,
-              args: @federated_ex.arguments, passive: passive)
+            if passive
+              uch.exchange(@upstream_exchange, type: @federated_ex.type, passive: true)
+            else
+              uch.exchange(@upstream_exchange, type: @federated_ex.type,
+                durable: @federated_ex.durable?, auto_delete: @federated_ex.auto_delete?,
+                args: @federated_ex.arguments.clone, passive: false)
+            end
           end
           args2 = ::AMQP::Client::Arguments.new({
             "x-downstream-name"  => System.hostname,

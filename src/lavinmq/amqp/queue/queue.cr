@@ -613,9 +613,11 @@ module LavinMQ::AMQP
       when "delayed-retry-min", "delayed-retry-multiplier", "delayed-retry-max"
         return apply_delayed_retry_policy(key, value.as_i64)
       when "federation-upstream"
+        return false if @exclusive || @arguments.has_key?("x-internal-purpose") || self.is_a?(DelayedQueue) || self.is_a?(Stream)
         settings.federation_upstream = value.as_s
         return true
       when "federation-upstream-set"
+        return false if @exclusive || @arguments.has_key?("x-internal-purpose") || self.is_a?(DelayedQueue) || self.is_a?(Stream)
         settings.federation_upstream_set = value.as_s
         return true
       when "consumer-timeout"
