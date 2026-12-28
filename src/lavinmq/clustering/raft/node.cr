@@ -145,7 +145,8 @@ module LavinMQ::Clustering::Raft
     # Load *state* from *storage*. Raft uses *address* and followers use *uri*
     # for replication.
     def initialize(@storage : Storage, *, state : HardState, @address : String, uri : String,
-                   @election_timeout : Time::Span, heartbeat_interval : Time::Span)
+                   @election_timeout : Time::Span, heartbeat_interval : Time::Span,
+                   @tls_contexts : Clustering::TLS::Contexts? = nil)
       @id = state.node_id
       @core = Core.new(@id, @address, uri, @election_timeout, heartbeat_interval,
         Time.instant, state)
@@ -160,10 +161,11 @@ module LavinMQ::Clustering::Raft
     end
 
     # Serves raft on *server*, and connects to the peers, with a TCPTransport
-    def run(server : TCPServer, password : String, on_replication : Proc(TCPSocket, Nil)? = nil) : Nil
+    def run(server : TCPServer, password : String, on_replication : Proc(Clustering::Socket, Nil)? = nil) : Nil
       transport = TCPTransport.new(password, @id, @address, ->deliver(TransportEvent),
         connect_timeout: {@election_timeout, 1.second}.max,
-        on_replication: on_replication, on_join: ->handle_join(Int32, String, Action, String))
+        on_replication: on_replication, on_join: ->handle_join(Int32, String, Action, String),
+        tls_contexts: @tls_contexts)
       execution_context.spawn(name: "Cluster listener") { transport.listen(server) }
       @transport = transport
       execution_context.spawn(name: "raft node #{@id.to_s(36)}") { event_loop }
@@ -321,7 +323,7 @@ module LavinMQ::Clustering::Raft
           wait_before_retry(response.result, deadline) || return "Raft node stopped"
         end
       end
-    rescue ex : TCPTransport::AuthError | IO::Error | Socket::Error | ArgumentError
+    rescue ex : TCPTransport::AuthError | IO::Error | Socket::Error | OpenSSL::Error | ArgumentError
       action.joins? ? "Cannot join through #{peer}: #{ex.message}" : "Cannot reach the leader at #{peer}: #{ex.message}"
     end
 

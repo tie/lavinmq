@@ -344,12 +344,24 @@ module LavinMQ
       end
 
       # Serves a follower that connected to the runner's cluster listener
-      def accept(socket : TCPSocket, header : Bytes? = nil) : Nil
+      def accept(socket : Clustering::Socket | TCPSocket, header : Bytes? = nil) : Nil
         return socket.close if fenced?
         Fiber::ExecutionContext.default.spawn(name: "Replication follower") { handle_socket(socket, header) }
       end
 
-      private def handle_socket(socket : TCPSocket, header : Bytes?)
+      private def admit_follower?(id : Int32) : Bool
+        if id == @id
+          Log.error { "Disconnecting follower with the clustering id of the leader" }
+          false
+        elsif !@coordinator.member?(id)
+          Log.warn { "Refusing follower id=#{id.to_s(36)}, it is not a member of the cluster" }
+          false
+        else
+          true
+        end
+      end
+
+      private def handle_socket(socket : Clustering::Socket | TCPSocket, header : Bytes?)
         Log.context.set(follower: socket.remote_address.to_s)
         address = ConnectionInfo::IPAddress.unmap_ipv6(socket.remote_address.address)
         follower = Follower.new(socket, @data_dir, self)
@@ -358,17 +370,7 @@ module LavinMQ
         # follower's full sync can block this one on @sync_lock.
         add_follower_address(address)
         authenticated = true
-        admitted = follower.accept! do |id|
-          if id == @id
-            Log.error { "Disconnecting follower with the clustering id of the leader" }
-            false
-          elsif !@coordinator.member?(id)
-            Log.warn { "Refusing follower id=#{id.to_s(36)}, it is not a member of the cluster" }
-            false
-          else
-            true
-          end
-        end
+        admitted = follower.accept! { |id| admit_follower?(id) }
         return unless admitted
         add_follower(follower) || return
         sync_and_serve(follower)
@@ -378,28 +380,31 @@ module LavinMQ
         Log.warn { ex.message }
       rescue IO::EOFError
         Log.info { "Follower disconnected" }
-      rescue ex : IO::Error
-        Log.warn(exception: ex) { "Follower disonnected: #{ex.message}" }
+      rescue ex : IO::Error | OpenSSL::Error
+        Log.warn(exception: ex) { "Follower disconnected: #{ex.message}" }
       rescue Coordinator::StaleLeadership
         Log.info { "Not the leader anymore, disconnecting the follower" }
       ensure
         remove_follower_address(address) if authenticated && address
         follower.try &.close
         # No follower closed it if it was disconnected before there was one
-        socket.close
+        socket.close rescue nil
       end
 
       private def add_follower(follower : Follower) : Bool
-        @lock.synchronize do
+        stale_follower = nil
+        added = @lock.synchronize do
           return false if fenced? # it would sync from files that aren't ours
-          if stale_follower = @followers.find { |f| f.id == follower.id }
+          if stale = @followers.find { |f| f.id == follower.id }
             Log.error { "Disconnecting stale follower with id #{follower.id.to_s(36)}" }
-            @followers.delete(stale_follower)
-            stale_follower.close
+            @followers.delete(stale)
+            stale_follower = stale
           end
           @followers << follower # Starts in Syncing state
           true
         end
+        stale_follower.try &.close
+        added
       end
 
       # The replication and client listeners may be bound differently, one
@@ -603,10 +608,12 @@ module LavinMQ
       # storing the checksums: later writes still change them, see #close
       def fence : Nil
         stop_confirming
-        @lock.synchronize do
-          @followers.each &.close
+        removed = @lock.synchronize do
+          list = @followers.dup
           @followers.clear
+          list
         end
+        removed.each &.close
         Fiber.yield # let follower fibers finish
       end
 

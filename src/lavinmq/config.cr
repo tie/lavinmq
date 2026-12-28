@@ -12,6 +12,7 @@ require "./sni_config"
 require "./config/options"
 require "./config/oauth_provider_config"
 require "./filesystem"
+require "./clustering/tls"
 
 module LavinMQ
   class Config
@@ -148,10 +149,12 @@ module LavinMQ
         raise Error.new("memory_pressure_gc_min_reclaim can't be negative (got #{@memory_pressure_gc_min_reclaim})")
       end
       validate_sni_tls!
-      validate_builtin_clustering! if @clustering && clustering_backend.builtin?
+      validate_clustering_tls!
+      validate_builtin_clustering!
     end
 
     private def validate_builtin_clustering! : Nil
+      return unless @clustering && clustering_backend.builtin?
       load_clustering_password_file
       if @clustering_secret.empty?
         raise Error.new("clustering requires a password shared by all nodes, set password or password_file in [clustering]")
@@ -258,6 +261,16 @@ module LavinMQ
     rescue ex
       raise Error.new("Invalid TLS settings for SNI host '#{host.hostname}': #{ex.message}") if tls_configured?
       @io.puts "WARNING: Invalid TLS settings for SNI host '#{host.hostname}': #{ex.message}"
+    end
+
+    private def validate_clustering_tls! : Nil
+      return unless @clustering && @clustering_tls
+      if clustering_tls_cert_path.empty?
+        raise Error.new("clustering tls enabled without tls_cert")
+      end
+      Clustering::TLS.build_state(self, configure_keylog: false)
+    rescue ex : OpenSSL::Error | File::Error
+      raise Error.new("Invalid clustering TLS settings: #{ex.message}")
     end
 
     private def parse_config_from_cli(argv)
@@ -646,6 +659,22 @@ module LavinMQ
 
     def tls_configured?
       !@tls_cert_path.empty?
+    end
+
+    def clustering_tls_cert_path : String
+      @clustering_tls_cert.empty? ? @tls_cert_path : @clustering_tls_cert
+    end
+
+    def clustering_tls_key_path : String
+      if !@clustering_tls_key.empty?
+        @clustering_tls_key
+      elsif !@clustering_tls_cert.empty?
+        @clustering_tls_cert
+      elsif !@tls_key_path.empty?
+        @tls_key_path
+      else
+        @tls_cert_path
+      end
     end
 
     # Whether a PROXY header from *address* is trusted. With no trusted sources

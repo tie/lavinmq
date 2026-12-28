@@ -222,7 +222,7 @@ module FollowerSpec
         spawn do
           buf = uninitialized UInt8[4096]
           loop do
-            client_socket.read(buf.to_slice)
+            break if client_socket.read(buf.to_slice) == 0
           end
         rescue IO::Error
           # socket closed
@@ -298,7 +298,7 @@ module FollowerSpec
         # Drain the client side so the synchronous replace doesn't block on LZ4 writes
         spawn do
           buf = uninitialized UInt8[4096]
-          loop { client_socket.read(buf.to_slice) }
+          loop { break if client_socket.read(buf.to_slice) == 0 }
         rescue IO::Error
         end
 
@@ -440,7 +440,7 @@ module FollowerSpec
         # Drain the client side so synchronous appends don't block on LZ4 writes
         spawn do
           buf = uninitialized UInt8[4096]
-          loop { client_socket.read(buf.to_slice) }
+          loop { break if client_socket.read(buf.to_slice) == 0 }
         rescue IO::Error
         end
 
@@ -479,7 +479,7 @@ module FollowerSpec
         # Drain the client side so the flush doesn't block, but never send an ack
         spawn do
           buf = uninitialized UInt8[4096]
-          loop { client_socket.read(buf.to_slice) }
+          loop { break if client_socket.read(buf.to_slice) == 0 }
         rescue IO::Error
         end
 
@@ -527,7 +527,7 @@ module FollowerSpec
 
         spawn do
           buf = uninitialized UInt8[4096]
-          loop { client_socket.read(buf.to_slice) }
+          loop { break if client_socket.read(buf.to_slice) == 0 }
         rescue IO::Error
         end
 
@@ -627,7 +627,7 @@ module FollowerSpec
 
         spawn do
           buf = uninitialized UInt8[4096]
-          loop { client_socket.read(buf.to_slice) }
+          loop { break if client_socket.read(buf.to_slice) == 0 }
         rescue IO::Error
         end
 
@@ -712,7 +712,7 @@ module FollowerSpec
         # Drain the client side so close's final flush doesn't block
         spawn do
           buf = uninitialized UInt8[4096]
-          loop { client_socket.read(buf.to_slice) }
+          loop { break if client_socket.read(buf.to_slice) == 0 }
         rescue IO::Error
         end
 

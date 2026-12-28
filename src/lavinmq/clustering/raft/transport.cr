@@ -2,6 +2,7 @@ require "socket"
 require "random/secure"
 require "uri"
 require "../../clustering"
+require "../tls"
 require "./messages"
 require "../../logger"
 require "../../accept_loop"
@@ -71,7 +72,8 @@ module LavinMQ::Clustering::Raft
 
     @outbound = Hash(String, Channel(Message)).new
     @lock = Mutex.new
-    @inbound = Set(TCPSocket).new
+    @inbound = Set(Clustering::Socket).new
+    @handshaking = Set(TCPSocket).new
     # Clustering ids connected to us: their address and number of connections
     @inbound_ids = Hash(Int32, Tuple(String, Int32)).new
     # Serialize claims and notifications to preserve event order. Holding @lock
@@ -84,8 +86,9 @@ module LavinMQ::Clustering::Raft
     # outbound connections in that of #update_peers, inbound in #listen's
     def initialize(@password : String, @id : Int32, @address : String,
                    @handler : TransportEvent ->, @connect_timeout = 1.second, @write_timeout = 2.seconds,
-                   @on_replication : Proc(TCPSocket, Nil)? = nil,
-                   @on_join : Proc(Int32, String, Action, String, JoinResponse)? = nil)
+                   @on_replication : Proc(Clustering::Socket, Nil)? = nil,
+                   @on_join : Proc(Int32, String, Action, String, JoinResponse)? = nil,
+                   @tls_contexts : Clustering::TLS::Contexts? = nil)
     end
 
     def inspect(io : IO)
@@ -131,8 +134,31 @@ module LavinMQ::Clustering::Raft
 
     # Not named after the peer's address: reading it fails for a connection
     # that was reset before it was accepted.
-    private def spawn_inbound(socket : TCPSocket) : Nil
-      spawn(name: "raft inbound") { inbound(socket) }
+    private def spawn_inbound(tcp : TCPSocket) : Nil
+      spawn(name: "raft inbound") do
+        peer = tcp.remote_address.to_s rescue "?"
+        wrapped = begin
+          registered = @lock.synchronize do
+            next false if @closed.get
+            @handshaking << tcp
+            true
+          end
+          unless registered
+            tcp.close rescue nil
+            next
+          end
+          begin
+            Clustering::TLS.wrap_server(tcp, @tls_contexts.try(&.server), handshake_timeout: @connect_timeout)
+          ensure
+            @lock.synchronize { @handshaking.delete(tcp) }
+          end
+        rescue ex : IO::Error | OpenSSL::Error
+          Log.debug { "Raft inbound TLS handshake failed from #{peer}: #{ex.message}" }
+          tcp.close rescue nil
+          next
+        end
+        inbound(wrapped)
+      end
     end
 
     def send(to : String, msg : Message) : Nil
@@ -147,30 +173,48 @@ module LavinMQ::Clustering::Raft
       begin
         authenticate_client(socket)
       ensure
+        socket.shutdown_read_write
+        socket.discard_write_buffer
         socket.close rescue nil
       end
-    rescue ex : IO::Error | Socket::Error | AuthError | ArgumentError
+    rescue ex : IO::Error | Socket::Error | OpenSSL::Error | AuthError | ArgumentError
       Log.warn { "Could not reach #{address}: #{ex.message}" }
       nil
     end
 
     def close : Nil
+      inbound_sockets = nil
+      handshaking_sockets = nil
       @lock.synchronize do
         @closed.set(true)
         @server.try &.close
         @outbound.each_value &.close
-        # Or peers stay connected to a transport that discards what they send
-        @inbound.each { |socket| socket.close rescue nil }
+        # Copy out before closing so socket teardown never holds @lock
+        inbound_sockets = @inbound.to_a
         @inbound.clear
+        handshaking_sockets = @handshaking.to_a
+        @handshaking.clear
+      end
+      handshaking_sockets.try &.each do |tcp|
+        tcp.shutdown_read_write
+        tcp.close rescue nil
+      end
+      inbound_sockets.try &.each do |socket|
+        # Shut down TCP to wake inbound's SSL_read; inbound's own ensure closes the socket
+        socket.shutdown_read_write
       end
     end
 
-    private def connect(peer : String) : TCPSocket
+    private def connect(peer : String) : Clustering::Socket
       host, _, port = peer.rpartition(':')
-      socket = TCPSocket.new(URI.unwrap_ipv6(host), port.to_i, connect_timeout: @connect_timeout)
+      unwrapped_host = URI.unwrap_ipv6(host)
+      tcp = TCPSocket.new(unwrapped_host, port.to_i, connect_timeout: @connect_timeout)
+      tcp.tcp_nodelay = true
+      enable_keepalive(tcp)
+      state = @tls_contexts.try &.state
+      hostname = state && state.verify_hostname? ? unwrapped_host : nil
+      socket = Clustering::TLS.wrap_client(tcp, state.try(&.client), hostname: hostname, handshake_timeout: @connect_timeout)
       socket.sync = false
-      socket.tcp_nodelay = true
-      enable_keepalive(socket)
       socket.read_timeout = @connect_timeout
       socket.write_timeout = @write_timeout
       socket
@@ -199,9 +243,11 @@ module LavinMQ::Clustering::Raft
               end
             end
           ensure
+            socket.shutdown_read_write
+            socket.discard_write_buffer
             socket.close rescue nil
           end
-        rescue ex : IO::Error | Socket::Error | AuthError | ArgumentError
+        rescue ex : IO::Error | Socket::Error | OpenSSL::Error | AuthError | ArgumentError
           return if @closed.get || ch.closed?
           if ex.is_a?(AuthError)
             Log.warn { "Connection to #{peer} refused: #{ex.message}" }
@@ -215,14 +261,16 @@ module LavinMQ::Clustering::Raft
       end
     end
 
-    # The peer sends nothing after authentication. Read to detect restarts
-    # without losing the next outbound message.
-    private def watch_for_close(socket : TCPSocket) : Channel(Nil)
+    # The peer sends nothing after authentication (and TLS servers disable
+    # post-handshake session tickets). Watch the underlying TCP socket so TLS
+    # connections never call SSL_read concurrently with outbound SSL_write.
+    private def watch_for_close(socket : Clustering::Socket) : Channel(Nil)
       closed = Channel(Nil).new
       socket.read_timeout = nil
+      reader = socket.tls? ? socket.tcp : socket
       spawn(name: "raft outbound close watch") do
-        socket.read_byte
-      rescue IO::Error | Socket::Error
+        reader.read_byte
+      rescue IO::Error | Socket::Error | OpenSSL::Error
       ensure
         closed.close
       end
@@ -236,7 +284,7 @@ module LavinMQ::Clustering::Raft
       end
     end
 
-    private def inbound(socket : TCPSocket) : Nil
+    private def inbound(socket : Clustering::Socket) : Nil
       @lock.synchronize do
         if @closed.get
           socket.close rescue nil
@@ -275,16 +323,18 @@ module LavinMQ::Clustering::Raft
       end
     rescue ex : AuthError
       Log.warn { "Rejected raft connection from #{socket.remote_address rescue "?"}: #{ex.message}" }
-    rescue ex : IO::Error | Socket::Error
+    rescue ex : IO::Error | Socket::Error | OpenSSL::Error
       Log.debug { "Raft inbound connection closed: #{ex.message}" }
     ensure
       if @lock.synchronize { @inbound.delete(socket) }
+        socket.shutdown_read_write
+        socket.discard_write_buffer
         socket.close rescue nil
       end
     end
 
     # Once removed from @inbound, only the replication server owns the socket.
-    private def hand_off_replication(socket : TCPSocket, magic : Bytes) : Nil
+    private def hand_off_replication(socket : Clustering::Socket, magic : Bytes) : Nil
       accept = @on_replication || return
       unless magic == StartV3
         socket.write StartV3
@@ -335,7 +385,7 @@ module LavinMQ::Clustering::Raft
       end
     end
 
-    private def enable_keepalive(socket : TCPSocket) : Nil
+    private def enable_keepalive(socket : Clustering::Socket | TCPSocket) : Nil
       socket.keepalive = true
       socket.tcp_keepalive_idle, socket.tcp_keepalive_interval, socket.tcp_keepalive_count = KEEPALIVE
     end
@@ -464,7 +514,11 @@ module LavinMQ::Clustering::Raft
       end
       response
     ensure
-      socket.try &.close rescue nil
+      if s = socket
+        s.shutdown_read_write
+        s.discard_write_buffer
+        s.close rescue nil
+      end
     end
 
     private def answer_join(socket, nonce, client_nonce, id, address, action, argument) : Nil

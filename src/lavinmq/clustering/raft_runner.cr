@@ -24,9 +24,10 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
       address: @config.clustering_advertised_address,
       uri: @advertised_uri,
       election_timeout: @config.clustering_election_timeout.milliseconds,
-      heartbeat_interval: @config.clustering_heartbeat_interval.milliseconds)
+      heartbeat_interval: @config.clustering_heartbeat_interval.milliseconds,
+      tls_contexts: @tls_contexts)
     # Disconnect removed members even if the broker is already running.
-    @node.on_member_removed { |id| @replicator.get.try &.drop_follower(id) }
+    @node.on_member_removed { |id| Fiber::ExecutionContext.default.spawn { @replicator.get.try &.drop_follower(id) } }
     # For lavinmqctl on another member, see ControlSocket
     @node.on_transfer_requested do |target|
       plan = nil
@@ -46,10 +47,11 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   end
 
   # Called on the Raft thread after the protocol header has been read.
-  private def accept_replication(socket : TCPSocket) : Nil
+  private def accept_replication(socket : Clustering::Socket) : Nil
     if (server = @replicator.get) && @accepting_followers.value && !@stopping.get
       server.accept(socket, StartV3)
     else
+      socket.shutdown_read_write
       socket.close
     end
   end
@@ -59,7 +61,7 @@ class LavinMQ::Clustering::RaftRunner < LavinMQ::Clustering::Runner
   def run(service : BrokerService) : Nil
     return if @stopping.get
     server = @cluster_listener.get || raise "Cluster port not bound"
-    @node.run(server, @config.clustering_secret, ->accept_replication(TCPSocket))
+    @node.run(server, @config.clustering_secret, ->accept_replication(Clustering::Socket))
     # Pending nodes must be reachable before an operator can add them.
     Log.info { "Waiting for bootstrap_cluster or admission by an existing cluster" } unless @node.membership
     SystemD.notify_ready

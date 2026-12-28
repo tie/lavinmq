@@ -674,7 +674,7 @@ describe Raft::TCPTransport do
     port = server.local_address.port
     addr = "127.0.0.1:#{port}"
     transport = Raft::TCPTransport.new("secret", 1, addr, ->(_e : Raft::TransportEvent) { },
-      on_replication: ->(s : TCPSocket) { s.close })
+      on_replication: ->(s : LavinMQ::Clustering::Socket) { s.close })
     spawn transport.listen(server)
 
     # A future Raft peer gets MAGIC back and EOF

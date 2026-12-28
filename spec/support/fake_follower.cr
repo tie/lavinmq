@@ -45,7 +45,7 @@ class FakeSocket < TCPSocket
   end
 
   delegate read, write, to: @io
-  delegate close, closed?, to: @io
+  delegate close, closed?, close_read, close_write, shutdown_read_write, to: @io
 
   # ack_loop sets read_timeout to drive its flush/ack-deadline cadence; route it
   # to the backing UNIXSocket so reads actually time out in specs.

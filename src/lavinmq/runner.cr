@@ -41,6 +41,10 @@ module LavinMQ
       "Requires the builtin clustering backend"
     end
 
+    # Reload backend-specific TLS contexts on SIGHUP.
+    def reload_tls : Nil
+    end
+
     # Backend metrics are available throughout the process lifetime.
     def write_metrics(writer) : Nil
     end

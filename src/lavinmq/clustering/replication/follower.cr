@@ -1,4 +1,5 @@
 require "../../clustering"
+require "../tls"
 require "crypto/subtle"
 require "./file_index"
 require "../../config"
@@ -51,10 +52,13 @@ module LavinMQ
       @pending_fsyncs = Array(String).new
       getter id = -1
       getter protocol_version = 1
-      getter remote_address
+      getter remote_address : ::Socket::IPAddress
       getter state
 
-      def initialize(@socket : TCPSocket, @data_dir : String, @file_index : FileIndex)
+      @socket : Clustering::Socket
+
+      def initialize(socket : Clustering::Socket | TCPSocket, @data_dir : String, @file_index : FileIndex)
+        @socket = socket.is_a?(Clustering::Socket) ? socket : Clustering::Socket.new(socket)
         @socket.sync = true # Use buffering in lz4
         @socket.read_buffering = true
         @socket.write_timeout = 3.seconds # don't wait for blocked followers
@@ -88,7 +92,7 @@ module LavinMQ
         admitted = yield @id
         @socket.write_byte(admitted ? 0u8 : 2u8) if @protocol_version >= 3
         return false unless admitted
-        Config.instance.apply_tcp_keepalive(@socket)
+        Config.instance.apply_tcp_keepalive(@socket.tcp)
         @socket.read_timeout = nil # assumed authed followers are well behaving
         Log.info { "Accepted ID #{@id.to_s(36)}" }
         true
@@ -102,52 +106,33 @@ module LavinMQ
       # count recorded as that follower's synced baseline, so the snapshot and
       # the baseline agree and in-flight writes aren't duplicated.
       def full_sync(caps : Hash(String, Int64)? = nil) : Nil
-        # Relax the write timeout for the bulk transfer; ack_loop restores the
-        # tight ACK_TIMEOUT when the follower enters the streaming phase.
-        @socket.write_timeout = SYNC_WRITE_TIMEOUT
-        send_file_list(caps: caps)
-        send_requested_files(caps: caps)
+        @running.add
+        begin
+          # Relax the write timeout for the bulk transfer; ack_loop restores the
+          # tight ACK_TIMEOUT when the follower enters the streaming phase.
+          @socket.write_timeout = SYNC_WRITE_TIMEOUT
+          send_file_list(caps: caps)
+          send_requested_files(caps: caps)
+        ensure
+          @running.done
+        end
       end
 
       def ack_loop(ack_timeout : Time::Span = ACK_TIMEOUT, fallback_flush_interval : Time::Span = 100.milliseconds)
         @running.add
-        @running.spawn(name: "Replication follower flush loop") { flush_loop }
-        # The ack deadline as write timeout while streaming; full_sync used SYNC_WRITE_TIMEOUT
+        # Configure timeouts before spawning flush_loop so its first flush uses ack_timeout
         @socket.write_timeout = ack_timeout
-        @socket.read_timeout = fallback_flush_interval # Wait for an ack max this time, otherwise flush the buffer to trigger acks
-        # When data is outstanding and unacked, the time we first noticed it.
-        # Reset to nil on any ack (progress) or when fully caught up, so the
-        # deadline measures time-since-data-became-outstanding, not since the
-        # last ack (which would be stale after an idle period).
-        unacked_since : Time::Instant? = nil
+        # Keep read_timeout nil so TLS sockets never unwind IO::TimeoutError
+        # through OpenSSL's C stack frames; flush_loop drives the fallback flush
+        # and ack deadline timer and shuts the socket down on timeout.
+        @socket.read_timeout = nil
+        @running.spawn(name: "Replication follower flush loop") { flush_loop(ack_timeout, fallback_flush_interval) }
         loop do
           len = @socket.read_bytes(Int64, IO::ByteFormat::LittleEndian)
           @acked_bytes.add(len)
-          unacked_since = nil       # progress; restart the deadline
           @ack_notify.try_send(nil) # wake any publish-confirm waiter
-        rescue IO::TimeoutError
-          @write_lock.synchronize do
-            write_pending_fsyncs
-            @lz4.flush
-          end
-          # A connected follower that stops acking while data is outstanding
-          # (blocked on its own sync, GC pause, half-open socket) would
-          # otherwise stall publish confirms indefinitely. Drop it from the
-          # replica set like the write_timeout path does for blocked writes;
-          # it will re-sync on reconnect. Healthy-but-behind followers keep
-          # acking, so unacked_since keeps resetting and they're never dropped.
-          if lag_in_bytes > 0
-            now = Time.instant
-            unacked_since ||= now
-            if now - unacked_since > ack_timeout
-              Log.warn { "No ack for #{ack_timeout}, disconnecting follower id=#{@id.to_s(36)}" }
-              break
-            end
-          else
-            unacked_since = nil
-          end
         end
-      rescue IO::EOFError | Socket::Error | IO::Error
+      rescue IO::EOFError | Socket::Error | IO::Error | OpenSSL::Error
         # socket closed
       ensure
         @ack_notify.close      # unblock any waiter; this follower is gone
@@ -168,23 +153,49 @@ module LavinMQ
       # waiting for the ack_loop's 100ms flush timeout. Write errors are
       # swallowed: a broken socket is detected by ack_loop, which closes
       # @ack_notify so a wait_for_confirm waiter still unblocks.
-      private def flush : Nil
+      private def flush : Bool
         @write_lock.synchronize do
           write_pending_fsyncs
           @lz4.flush
         end
-      rescue IO::Error | Socket::Error
+        true
+      rescue IO::Error | Socket::Error | OpenSSL::Error
+        false
       end
 
-      # Flushes on behalf of request_flush callers. Runs in its own fiber,
-      # spawned by ack_loop on the default execution context: the publish
-      # confirm loop runs on an isolated thread and must not write the socket
-      # itself — the socket's fd belongs to the default context's event loop
-      # (ack_loop keeps a read pending on it), and a write that blocks from
-      # another context raises instead of waiting.
-      private def flush_loop
-        while @flush_requested.receive?
-          flush
+      # Flushes on behalf of request_flush callers and drives the periodic
+      # fallback flush + ack deadline check. Runs in its own fiber on the
+      # default execution context so the publish confirm loop (isolated thread)
+      # never touches the socket directly.
+      private def flush_loop(ack_timeout : Time::Span, fallback_flush_interval : Time::Span) : Nil
+        last_acked = @acked_bytes.get
+        unacked_since : Time::Instant? = nil
+        loop do
+          select
+          when req = @flush_requested.receive?
+            break unless req
+          when timeout(fallback_flush_interval)
+          end
+          unless flush
+            @socket.close_read
+            break
+          end
+          acked = @acked_bytes.get
+          if acked != last_acked
+            last_acked = acked
+            unacked_since = nil
+          end
+          if lag_in_bytes > 0
+            now = Time.instant
+            unacked_since ||= now
+            if now - unacked_since > ack_timeout
+              Log.warn { "No ack for #{ack_timeout}, disconnecting follower id=#{@id.to_s(36)}" }
+              @socket.close_read
+              break
+            end
+          else
+            unacked_since = nil
+          end
         end
       end
 
@@ -443,24 +454,23 @@ module LavinMQ
       end
 
       def close
+        # Shut down the underlying TCP transport first so any active full_sync,
+        # ack_loop, or flush_loop unwinds cleanly, then wait for all socket
+        # readers/writers to exit before calling SSL_shutdown / closing @socket.
+        @socket.shutdown_read_write
+        @running.wait
         begin
-          # Don't @lz4.close here: it writes the end-of-frame and flushes to
-          # the socket, which blocks (and re-raises the write timeout) when the
-          # follower stopped reading and the send buffer is full — the exact
-          # case that drops a follower mid full_sync. That used to skip the
-          # @socket.close below, leaving the socket open so the follower never
-          # saw a disconnect and never reconnected. close always means the
-          # follower is being dropped and will reconnect + re-sync, so a clean
-          # frame-end has no value and any buffered (hence unacked, non-durable)
-          # data is safely discarded. Just close the socket; the LZ4 writer's
-          # context is freed by its finalizer.
+          # Don't @lz4.close here: buffered unacked data is safely discarded,
+          # and the LZ4 writer context is freed by its finalizer.
           @write_lock.synchronize do
-            @socket.close
+            unless @socket.closed?
+              @socket.discard_write_buffer
+              @socket.close
+            end
           end
-        rescue IO::Error
+        rescue IO::Error | OpenSSL::Error
           # ignore connection errors while closing
         end
-        @running.wait
         # Normally ack_loop's ensure has closed these by now, but a follower
         # whose ack_loop never ran (e.g. its join failed after mark_synced!)
         # must still read as dead and unblock any wait_for_confirm waiter,

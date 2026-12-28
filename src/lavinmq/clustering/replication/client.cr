@@ -1,5 +1,6 @@
 require "crypto/subtle"
 require "../../clustering"
+require "../tls"
 require "../../rate_limiter"
 require "../../filesystem"
 require "./checksums"
@@ -71,7 +72,8 @@ module LavinMQ
       @close_done = Channel(Nil).new
       # Read by #follows? from the runner's fiber while #follow sets it
       @leader = Atomic(Leader?).new(nil)
-      @socket : TCPSocket?
+      @socket : Clustering::Socket?
+      @connecting_tcp = Atomic(TCPSocket?).new(nil)
       getter streamed_bytes = 0_u64
 
       # To a HTTP::PrometheusWriter, see Runner#write_metrics
@@ -109,7 +111,8 @@ module LavinMQ
       # fsynced yet, fsynced with the next fsync request (see #make_dirs)
       @created_dirs = Set(String).new
 
-      def initialize(@config : Config, @id : Int32, @password : String)
+      def initialize(@config : Config, @id : Int32, @password : String, tls_contexts : TLS::Contexts? = nil)
+        @tls_contexts = tls_contexts || TLS::Contexts.from_config(@config)
         System.maximize_fd_limit
         @data_dir = config.data_dir
         @files = Hash(String, File).new do |h, k|
@@ -165,6 +168,37 @@ module LavinMQ
         follow_loop(leader)
       end
 
+      private def connect_leader_socket(host : String, port : Int32) : Clustering::Socket?
+        tcp = TCPSocket.new(host, port, connect_timeout: 5.seconds)
+        closed_before_wrap = @close_lock.synchronize do
+          next true if @closed
+          @connecting_tcp.set(tcp)
+          false
+        end
+        if closed_before_wrap
+          tcp.close rescue nil
+          return
+        end
+        socket = begin
+          state = @tls_contexts.state
+          hostname = state && state.verify_hostname? ? host : nil
+          TLS.wrap_client(tcp, state.try(&.client), hostname: hostname, handshake_timeout: 5.seconds)
+        ensure
+          @connecting_tcp.set(nil)
+        end
+        closed_after_wrap = @close_lock.synchronize do
+          next true if @closed
+          @socket = socket
+          false
+        end
+        if closed_after_wrap
+          socket.shutdown_read_write
+          socket.close
+          return
+        end
+        socket
+      end
+
       private def follow_loop(leader : Leader)
         host = leader.host
         port = leader.port
@@ -175,7 +209,7 @@ module LavinMQ
         loop do
           hash_local_files
           return if @closed
-          @socket = socket = TCPSocket.new(host, port)
+          socket = connect_leader_socket(host, port) || return
           socket.sync = true
           socket.read_buffering = false # use lz4 buffering
           lz4 = Compress::LZ4::Reader.new(socket)
@@ -183,10 +217,14 @@ module LavinMQ
           handshake_retry = 1.second
           Log.info { "Streaming changes" }
           stream_changes(socket, lz4)
-        rescue ex : IO::Error | Error | Compress::LZ4::LZ4Error
+        rescue ex : IO::Error | OpenSSL::Error | Error | Compress::LZ4::LZ4Error
           trust(false)
           lz4.try &.close
-          socket.try &.close
+          if s = socket
+            s.shutdown_read_write
+            s.discard_write_buffer
+            s.close
+          end
           break if @closed
           if ex.is_a?(Error)
             # Back off persistent protocol, authentication and membership failures.
@@ -309,7 +347,7 @@ module LavinMQ
       end
 
       private def set_socket_opts(socket)
-        @config.apply_tcp_keepalive(socket)
+        @config.apply_tcp_keepalive(socket.tcp)
       end
 
       private def sync_files(socket, lz4)
@@ -566,6 +604,7 @@ module LavinMQ
         end
       ensure
         @acks.close
+        @ack_loops.wait
         log_loop_done.try &.close
       end
 
@@ -756,8 +795,10 @@ module LavinMQ
           socket.write_bytes ack_bytes, IO::ByteFormat::LittleEndian if ack_bytes > 0
         end
       rescue Channel::ClosedError
-      rescue IO::Error
-        socket.close rescue nil
+      rescue IO::Error | OpenSSL::Error
+        # Wake stream_changes without closing SSL* concurrently with SSL_read;
+        # follow_loop closes the socket after @ack_loops.wait completes.
+        socket.shutdown_read_write
       end
 
       # Make all replicated writes durable before acking the leader.
@@ -897,6 +938,14 @@ module LavinMQ
       # On promotion both the leader watcher and the runner close the
       # client, and the leader starts as soon as its call returns, so a call
       # made while another is closing waits for it to finish with the data dir.
+      private def shutdown_active_sockets
+        if tcp = @connecting_tcp.swap(nil)
+          tcp.shutdown_read_write
+          tcp.close rescue nil
+        end
+        @socket.try &.shutdown_read_write
+      end
+
       def close
         follow_started = false
         closing = @close_lock.synchronize do
@@ -912,7 +961,8 @@ module LavinMQ
         end
         @closing.close
         @files.each_value &.close
-        @socket.try &.close
+        shutdown_active_sockets
+        @acks.close
         if follow_started
           select
           when @follower_done.receive?
@@ -920,14 +970,15 @@ module LavinMQ
             Log.warn { "Follower loop did not exit within timeout, forcing shutdown" }
           end
         end
-        # The ack loop keeps draining acks buffered in @acks even after the
-        # channel is closed, syncing to disk before each send. Wait for it to
-        # finish before closing @data_dir_fd below, or its syncfs would hit a
-        # closed (or worse, reused) fd and the process would exit 1 mid
-        # shutdown/promotion. Closing @acks is normally done by stream_changes,
-        # but do it here too in case the follower loop is stuck.
-        @acks.close
+        # Wait for the ack loop to finish before closing the socket or @data_dir_fd
+        # so SSL_shutdown never races with send_ack_loop and syncfs never hits a closed fd.
         @ack_loops.wait
+        if s = @socket
+          unless s.closed?
+            s.discard_write_buffer
+            s.close rescue nil
+          end
+        end
         # Finalize all pending checksums
         finalize_digests
         @checksums.store

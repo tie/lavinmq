@@ -5,6 +5,7 @@ require "./coordinator"
 require "./replication/server"
 require "../runner"
 require "../accept_loop"
+require "./tls"
 
 # Shared broker and replication lifecycle for EtcdRunner and RaftRunner.
 # The listener lives for the process. Each leadership term gets its own
@@ -26,9 +27,18 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   # Set when the leader_elected hook runs, so leader_lost only follows it
   @announced_leader = Atomic(Bool).new(false)
 
+  @tls_contexts : TLS::Contexts
+
   def initialize(@config : Config, @id : Int32)
     @advertised_uri = Runner.advertised_uri(@config)
+    @tls_contexts = TLS::Contexts.from_config(@config)
     Log.info { "ID: #{@id.to_s(36)}" }
+  end
+
+  def reload_tls : Nil
+    @tls_contexts.reload(@config)
+  rescue ex : OpenSSL::Error | File::Error
+    Log.error { "Failed to reload clustering TLS context, keeping previous configuration: #{ex.message}" }
   end
 
   def bind : Nil
@@ -103,7 +113,7 @@ abstract class LavinMQ::Clustering::Runner < LavinMQ::Runner
   private def spawn_replication_client(service : BrokerService, leader : Replication::Client::Leader,
                                        secret : String, downgrade_allowed = true) : Replication::Client
     service.forward(leader)
-    client = Replication::Client.new(@config, @id, secret)
+    client = Replication::Client.new(@config, @id, secret, tls_contexts: @tls_contexts)
     client.downgrade_allowed = downgrade_allowed
     client.on_trust { |l, trusted| service.trust(l, trusted) }
     @replication_client.set(client)

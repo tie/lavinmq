@@ -72,7 +72,18 @@ class LavinMQ::Clustering::EtcdRunner < LavinMQ::Clustering::Runner
   private def accept_followers(server : TCPServer) : Nil
     AcceptLoop.each(server, "Replication listener", @accepting_followers) do |socket|
       if replicator = @replicator.get
-        replicator.accept(socket)
+        if server_ctx = @tls_contexts.server
+          spawn(name: "Replication TLS handshake") do
+            peer = socket.remote_address.to_s rescue "?"
+            wrapped = TLS.wrap_server(socket, server_ctx)
+            replicator.accept(wrapped)
+          rescue ex : IO::Error | OpenSSL::Error
+            Log.warn { "Replication TLS handshake failed from #{peer}: #{ex.message}" }
+            socket.close rescue nil
+          end
+        else
+          replicator.accept(socket)
+        end
       else
         socket.close
       end

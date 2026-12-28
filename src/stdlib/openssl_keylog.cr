@@ -10,6 +10,9 @@ end
 class OpenSSL::SSL::Context::Server
   # Registry mapping SSL context handles to keylog files.
   # Required because OpenSSL's keylog callback doesn't support user data.
+  # Guarded by a mutex because Raft handshakes run on a dedicated OS thread
+  # while SIGHUP reloads run on the default execution context.
+  @@keylog_lock = Mutex.new
   @@keylog_files = Hash(LibSSL::SSLContext, File).new
 
   # Sets the SSL keylog file path for this context. When set, TLS session keys
@@ -19,26 +22,37 @@ class OpenSSL::SSL::Context::Server
   # Requires OpenSSL 1.1.1+ or LibreSSL 3.4.1+.
   def keylog_file=(path : String?)
     {% if LibSSL.has_method?(:ssl_ctx_set_keylog_callback) %}
-      @@keylog_files.delete(@handle).try &.close
-      if path
-        @@keylog_files[@handle] = File.open(path, "a").tap &.sync = true
-        LibSSL.ssl_ctx_set_keylog_callback(@handle, ->(ssl : LibSSL::SSL, line : LibC::Char*) {
-          ssl_ctx = LibSSL.ssl_get_ssl_ctx(ssl).as(LibSSL::SSLContext)
-          if f = @@keylog_files[ssl_ctx]?
+      @@keylog_lock.synchronize do
+        @@keylog_files.delete(@handle).try &.close
+        if path
+          @@keylog_files[@handle] = File.open(path, "a").tap &.sync = true
+          LibSSL.ssl_ctx_set_keylog_callback(@handle, ->(ssl : LibSSL::SSL, line : LibC::Char*) {
+            ssl_ctx = LibSSL.ssl_get_ssl_ctx(ssl).as(LibSSL::SSLContext)
             len = LibC.strlen(line)
             str = String.new(len + 1) do |buf|
               buf.copy_from(line, len)
               buf[len] = '\n'.ord.to_u8
               {len + 1, len + 1}
             end
-            f.print(str)
-          end
-        })
-      else
-        LibSSL.ssl_ctx_set_keylog_callback(@handle, nil)
+            @@keylog_lock.synchronize do
+              if f = @@keylog_files[ssl_ctx]?
+                f.print(str)
+              end
+            end
+          })
+        else
+          LibSSL.ssl_ctx_set_keylog_callback(@handle, nil)
+        end
       end
     {% else %}
       raise NotImplementedError.new("SSL keylog requires OpenSSL 1.1.1+ or LibreSSL 3.4.1+")
     {% end %}
+  end
+
+  def finalize
+    @@keylog_lock.synchronize do
+      @@keylog_files.delete(@handle).try &.close
+    end
+    super
   end
 end

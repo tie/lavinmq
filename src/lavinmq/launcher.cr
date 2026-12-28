@@ -217,6 +217,7 @@ module LavinMQ
       Log.warn { "Invalid configuration, keeping the running configuration: #{ex.message}" }
     else
       @service.reload
+      @runner.reload_tls
     end
 
     # Let the main fiber exit after #run returns so logging stays available

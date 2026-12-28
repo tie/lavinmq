@@ -70,8 +70,10 @@ module LavinMQ
     # A client that never completes the handshake mustn't hold the fiber
     def self.tls_handshake(client : Socket, context : OpenSSL::SSL::Context::Server) : OpenSSL::SSL::Socket::Server
       client.read_timeout = ProxyProtocol::HANDSHAKE_TIMEOUT
+      client.write_timeout = ProxyProtocol::HANDSHAKE_TIMEOUT
       ssl = OpenSSL::SSL::Socket::Server.new(client, context, sync_close: true)
       client.read_timeout = nil
+      client.write_timeout = nil
       ssl
     end
   end

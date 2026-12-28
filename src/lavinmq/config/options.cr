@@ -510,6 +510,36 @@ module LavinMQ
       @[EnvOpt("LAVINMQ_CLUSTERING_PORT")]
       property clustering_port = DEFAULT_CLUSTERING_PORT
 
+      @[CliOpt("", "--clustering-tls=BOOL", "Enable TLS for inter-node clustering traffic (default: false)", section: "clustering")]
+      @[IniOpt(ini_name: tls, section: "clustering", reloadable: false)]
+      @[EnvOpt("LAVINMQ_CLUSTERING_TLS")]
+      property? clustering_tls = false
+
+      @[CliOpt("", "--clustering-tls-cert=FILE", "TLS certificate (including chain) for clustering (defaults to [main] tls_cert)", section: "clustering")]
+      @[IniOpt(ini_name: tls_cert, section: "clustering")]
+      @[EnvOpt("LAVINMQ_CLUSTERING_TLS_CERT")]
+      property clustering_tls_cert = ""
+
+      @[CliOpt("", "--clustering-tls-key=FILE", "TLS private key for clustering (defaults to [main] tls_key)", section: "clustering")]
+      @[IniOpt(ini_name: tls_key, section: "clustering")]
+      @[EnvOpt("LAVINMQ_CLUSTERING_TLS_KEY")]
+      property clustering_tls_key = ""
+
+      @[CliOpt("", "--clustering-tls-ca-cert=FILE", "CA certificate file or directory used to verify clustering peers", section: "clustering")]
+      @[IniOpt(ini_name: tls_ca_cert, section: "clustering")]
+      @[EnvOpt("LAVINMQ_CLUSTERING_TLS_CA_CERT")]
+      property clustering_tls_ca_cert = ""
+
+      @[CliOpt("", "--clustering-tls-verify-peer=BOOL", "Require and verify peer TLS certificates for clustering (default: true)", section: "clustering")]
+      @[IniOpt(ini_name: tls_verify_peer, section: "clustering")]
+      @[EnvOpt("LAVINMQ_CLUSTERING_TLS_VERIFY_PEER")]
+      property? clustering_tls_verify_peer = true
+
+      @[CliOpt("", "--clustering-tls-verify-hostname=BOOL", "Verify peer TLS certificate hostname for clustering (default: true)", section: "clustering")]
+      @[IniOpt(ini_name: tls_verify_hostname, section: "clustering")]
+      @[EnvOpt("LAVINMQ_CLUSTERING_TLS_VERIFY_HOSTNAME")]
+      property? clustering_tls_verify_hostname = true
+
       @[IniOpt(section: "amqp")]
       property max_consumers_per_channel = 0
 
