@@ -4,6 +4,16 @@ import * as Helpers from './helpers.js'
 import * as DOM from './dom.js'
 import * as Form from './form.js'
 
+function formatUri (u) {
+  try {
+    const parsed = new URL(u)
+    if (parsed.password) parsed.password = '***'
+    return decodeURI(parsed.toString())
+  } catch {
+    return String(u).replace(/(^amqps?:\/\/[^:@/]+):([^@]+)@/, '$1:***@')
+  }
+}
+
 Helpers.addVhostOptions('createUpstream')
 
 let url = 'api/parameters/federation-upstream'
@@ -18,7 +28,8 @@ const utOpts = { url, keyColumns: ['vhost', 'name'] }
 const upstreamsTable = Table.renderTable('upstreamTable', utOpts, (tr, item) => {
   Table.renderCell(tr, 0, item.vhost)
   Table.renderCell(tr, 1, item.name)
-  Table.renderCell(tr, 2, decodeURI(item.value.uri.replace(/:([^:]+)@/, ':***@')))
+  const uris = Array.isArray(item.value.uri) ? item.value.uri : (item.value.uri ? [item.value.uri] : [])
+  Table.renderCell(tr, 2, uris.map(formatUri).join(', '))
   Table.renderCell(tr, 3, item.value['prefetch-count'])
   Table.renderCell(tr, 4, item.value['reconnect-delay'])
   Table.renderCell(tr, 5, item.value['ack-mode'])
@@ -45,7 +56,9 @@ const upstreamsTable = Table.renderTable('upstreamTable', utOpts, (tr, item) => 
 
   const editBtn = DOM.button.edit({
     click: function () {
-      Form.editItem('#createUpstream', item)
+      Form.editItem('#createUpstream', item, {
+        uri: item => Array.isArray(item.value?.uri) ? item.value.uri.join('\n') : (item.value?.uri ?? '')
+      })
       document.getElementById('add-upstream-dialog').showModal()
     }
   })
@@ -76,7 +89,10 @@ document.querySelector('#createUpstream').addEventListener('submit', function (e
   const url = HTTP.url`api/parameters/federation-upstream/${vhost}/${name}`
   const body = {
     value: {
-      uri: data.get('uri'),
+      uri: (() => {
+        const lines = data.get('uri').split(/[\r\n]+/).map(u => u.trim()).filter(Boolean)
+        return lines.length > 1 ? lines : (lines[0] ?? '')
+      })(),
       'prefetch-count': parseInt(data.get('prefetch-count')),
       'reconnect-delay': parseInt(data.get('reconnect-delay')),
       'ack-mode': data.get('ack-mode'),

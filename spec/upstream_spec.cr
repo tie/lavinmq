@@ -4,6 +4,16 @@ require "../src/lavinmq/federation/upstream"
 require "../src/lavinmq/federation/upstream_store"
 
 module UpstreamSpecHelpers
+  # Reserves an ephemeral IPv6 loopback port without calling listen(2) so
+  # connect() deterministically receives ECONNREFUSED with no TOCTOU race.
+  def self.with_refused_port(&)
+    sock = TCPSocket.new(Socket::Family::INET6)
+    sock.bind(Socket::IPAddress.new("::1", 0))
+    yield sock.local_address.port
+  ensure
+    sock.try &.close
+  end
+
   def self.setup_qs(ch) : {AMQP::Client::Exchange, AMQP::Client::Queue}
     x = ch.exchange("", "direct", passive: true)
     ch.queue("federation_q1")
@@ -2384,5 +2394,137 @@ describe LavinMQ::Federation::Upstream do
         end
       end
     end
+  end
+
+  describe "multiple URIs" do
+    it "fails over rapidly to a reachable URI without waiting reconnect_delay" do
+      with_amqp_server do |s|
+        vhost = s.vhosts["/"]
+        UpstreamSpecHelpers.with_refused_port do |dead_port|
+          # Large reconnect_delay: fast intra-round failover must connect immediately
+          upstream = LavinMQ::Federation::Upstream.new(
+            vhost, "multi-fast", ["amqp://guest:guest@[::1]:#{dead_port}", s.amqp_server.url],
+            queue: "multi_fast_q", reconnect_delay: 30.seconds
+          )
+          with_channel(s) do |ch|
+            q = ch.queue("multi_fast_q")
+            q.publish_confirm("hello-multi")
+            link = upstream.link(vhost.queue("multi_fast_q"))
+            wait_for(5.seconds) { link.state.running? }
+            got = Channel(String).new(1)
+            q.subscribe(no_ack: false) { |m| got.send m.body_io.to_s; m.ack }
+            got.receive.should eq "hello-multi"
+          end
+          upstream.close
+        end
+      end
+    end
+
+    it "reuses upstream exchange resources when adding, removing, or reordering cluster URIs" do
+      with_amqp_server do |s|
+        vhost = s.vhosts["/"]
+        store = vhost.upstreams
+        s.vhosts.create("upstream")
+        up_vhost = s.vhosts["upstream"]
+        url1 = "#{s.amqp_server.url}/upstream"
+        url2 = "amqp://guest:guest@[::1]:1/upstream"
+
+        store.create_upstream("cluster", JSON.parse(%({"uri": ["#{url1}", "#{url2}"], "exchange": "up_ex"})))
+        vhost.declare_exchange("down_ex", "direct", true, false)
+        store.reconcile_link(vhost.exchange("down_ex"), "cluster", nil)
+        wait_for { store.find! { |u| u.name == "cluster" }.links.first?.try(&.state.running?) }
+
+        up_q_name = up_vhost.queues.find!(&.name.starts_with?("federation:")).name
+        # Reorder and add a third URI: overlap with url1 must preserve the upstream queue
+        store.create_upstream("cluster", JSON.parse(%({"uri": ["#{url2}", "#{url1}", "amqp://guest:guest@[::1]:2/upstream"], "exchange": "up_ex"})))
+        up_vhost.queue?(up_q_name).should_not be_nil
+        store.delete_upstream("cluster")
+      end
+    end
+
+    it "supports array URIs in federation-upstream-set overrides" do
+      with_amqp_server do |s|
+        vhost = s.vhosts["/"]
+        store = vhost.upstreams
+        store.create_upstream("base", JSON.parse(%({"uri": "#{s.amqp_server.url}"})))
+        store.create_upstream_set("set_multi", JSON.parse(%([{"upstream": "base", "uri": ["#{s.amqp_server.url}", "amqp://guest:guest@[::1]:1"]}])))
+        set = store.get_set?("set_multi").should_not be_nil
+        set.first.uris.size.should eq 2
+      end
+    end
+
+    it "rejects invalid upstream URI parameters without persisting them to vhost" do
+      with_http_server do |http, s|
+        vhost = s.vhosts["/"]
+        bad_empty = http.put("/api/parameters/federation-upstream/%2f/bad_empty", body: %({"value": {"uri": []}}))
+        bad_empty.status_code.should eq 400
+        vhost.parameters[{"federation-upstream", "bad_empty"}]?.should be_nil
+
+        bad_scheme = http.put("/api/parameters/federation-upstream/%2f/bad_scheme", body: %({"value": {"uri": "http://example.com"}}))
+        bad_scheme.status_code.should eq 400
+        vhost.parameters[{"federation-upstream", "bad_scheme"}]?.should be_nil
+
+        bad_missing = http.put("/api/parameters/federation-upstream/%2f/bad_missing", body: %({"value": {}}))
+        bad_missing.status_code.should eq 400
+        vhost.parameters[{"federation-upstream", "bad_missing"}]?.should be_nil
+      end
+    end
+
+    it "fails over to a reachable URI during ExchangeLink cleanup" do
+      with_amqp_server do |s|
+        vhost = s.vhosts["/"]
+        store = vhost.upstreams
+        s.vhosts.create("upstream")
+        up_vhost = s.vhosts["upstream"]
+        UpstreamSpecHelpers.with_refused_port do |dead_port|
+          dead_url = "amqp://guest:guest@[::1]:#{dead_port}/upstream"
+          live_url = "#{s.amqp_server.url}/upstream"
+          store.create_upstream("cl", JSON.parse(%({"uri": ["#{dead_url}", "#{live_url}"], "exchange": "up_ex"})))
+          vhost.declare_exchange("down_ex", "direct", true, false)
+          store.reconcile_link(vhost.exchange("down_ex"), "cl", nil)
+          wait_for { store.find! { |u| u.name == "cl" }.links.first?.try(&.state.running?) }
+
+          up_q_name = up_vhost.queues.find!(&.name.starts_with?("federation:")).name
+          store.delete_upstream("cl")
+          wait_for { up_vhost.queue?(up_q_name).nil? }
+        end
+      end
+    end
+
+    it "backs off instead of spinning when multi-URI links fail immediately after reaching Running" do
+      with_amqp_server do |s|
+        vhost = s.vhosts["/"]
+        upstream = LavinMQ::Federation::Upstream.new(
+          vhost, "multi-uri-backoff",
+          ["amqp://[::1]:1", "amqp://[::1]:2"],
+          nil, "q1",
+          reconnect_delay: 10.seconds
+        )
+        link = FailingAfterRunningLink.new(upstream)
+        link.run
+        wait_for { link.attempts == 2 }
+        wait_for { link.state.stopped? }
+        50.times { Fiber.yield }
+        link.attempts.should eq 2
+        link.stop
+        link.wait_stopped
+      ensure
+        upstream.try &.close
+      end
+    end
+  end
+end
+
+class FailingAfterRunningLink < LavinMQ::Federation::Upstream::Link
+  getter attempts = 0
+
+  def name : String
+    "failing-after-running"
+  end
+
+  private def start_link
+    @attempts += 1
+    state(State::Running)
+    raise "406 PRECONDITION_FAILED"
   end
 end

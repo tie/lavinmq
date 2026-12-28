@@ -12,17 +12,35 @@ module LavinMQ
       @expires : Int64?
       @msg_ttl : Int64?
       getter name, log, vhost, type, consumer_tag
-      property uri, prefetch, reconnect_delay, ack_mode, exchange,
+      property uris : Array(URI)
+      property prefetch, reconnect_delay, ack_mode, exchange,
         max_hops, expires, msg_ttl, queue
 
-      def initialize(@vhost : VHost, @name : String, raw_uri : String,
+      def initialize(@vhost : VHost, @name : String, raw_uri : String | Array(String) | Array(URI),
                      @exchange = nil, @queue = nil,
                      @ack_mode = DEFAULT_ACK_MODE, @expires = DEFAULT_EXPIRES,
                      @max_hops = DEFAULT_MAX_HOPS, @msg_ttl = DEFAULT_MSG_TTL,
                      @prefetch = DEFAULT_PREFETCH, @reconnect_delay = DEFAULT_RECONNECT_DELAY,
                      consumer_tag = nil)
-        @consumer_tag = "federation-link-#{@name}"
-        @uri = URI.parse(raw_uri)
+        @consumer_tag = consumer_tag || "federation-link-#{@name}"
+        @uris = case raw_uri
+                in String
+                  [URI.parse(raw_uri)]
+                in Array(String)
+                  raise ArgumentError.new("At least one upstream uri is required") if raw_uri.empty?
+                  raw_uri.map { |u| URI.parse(u) }
+                in Array(URI)
+                  raise ArgumentError.new("At least one upstream uri is required") if raw_uri.empty?
+                  raw_uri.dup
+                end
+      end
+
+      def uri : URI
+        @uris.first
+      end
+
+      def uri=(value : URI)
+        @uris = [value]
       end
 
       def to_s(io : IO) : Nil
@@ -47,6 +65,7 @@ module LavinMQ
       # shallow dup would share @q_links/@ex_links with the original.
       def dup
         copy = super
+        copy.uris = @uris.dup
         copy.clear_links
         copy
       end

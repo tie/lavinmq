@@ -83,7 +83,7 @@
           </label>
           <label>
             <span>URI</span>
-            <input type="text" name="uri" required value="amqp://">
+            <textarea name="uri" rows="2" required>amqp://</textarea>
           </label>
           <label>
             <span>Prefetch</span>

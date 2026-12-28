@@ -11,10 +11,20 @@ module LavinMQ
         Log = LavinMQ::Log.for "federation.link"
         getter last_changed, error, state
 
+        private class ActiveURI
+          getter uri : URI
+          getter scrubbed : String
+
+          def initialize(@uri : URI, @scrubbed : String)
+          end
+        end
+
         @last_changed : Int64?
         @state = State::Stopped
         @error : String?
-        @scrubbed_uri : String
+        @uri_index : Int32
+        @active_uri : Atomic(ActiveURI)
+        @running_since : Time::Instant? = nil
         @last_unacked : UInt64?
         @upstream_connection : ::AMQP::Client::Connection?
         @upstream_channel : ::AMQP::Client::Channel?
@@ -26,9 +36,32 @@ module LavinMQ
         def initialize(@upstream : Upstream)
           @metadata = ::Log::Metadata.new(nil, {vhost: @upstream.vhost.name, upstream: @upstream.name})
           @log = Logger.new(Log, @metadata)
-          uri = @upstream.uri
-          ui = uri.userinfo
-          @scrubbed_uri = ui.nil? ? uri.to_s : uri.to_s.sub("#{ui}@", "")
+          @uri_index = rand(@upstream.uris.size)
+          initial_uri = @upstream.uris[@uri_index]
+          @active_uri = Atomic(ActiveURI).new(ActiveURI.new(initial_uri, scrub_uri(initial_uri)))
+        end
+
+        private def scrub_uri(uri : URI) : String
+          u = uri.dup
+          u.user = nil
+          u.password = nil
+          u.to_s
+        end
+
+        private def scrubbed_uri : String
+          @active_uri.get(:acquire).scrubbed
+        end
+
+        private def current_uri : URI
+          @active_uri.get(:acquire).uri
+        end
+
+        private def next_uri : URI
+          uris = @upstream.uris
+          uri = uris[@uri_index % uris.size]
+          @uri_index = (@uri_index + 1) % uris.size
+          @active_uri.set(ActiveURI.new(uri, scrub_uri(uri)), :release)
+          uri
         end
 
         def details_tuple
@@ -37,7 +70,7 @@ module LavinMQ
             vhost:          @upstream.vhost.name,
             timestamp:      @last_changed.try { |v| Time.unix_ms(v) },
             type:           self.is_a?(QueueLink) ? "queue" : "exchange",
-            uri:            @scrubbed_uri,
+            uri:            scrubbed_uri,
             resource:       name,
             error:          @error,
             status:         @state.to_s.downcase,
@@ -71,6 +104,11 @@ module LavinMQ
             next false if @state.terminated?
             next false if stop_link? && !stop_link?(state)
             @state = state
+            if state.running?
+              @running_since = Time.instant
+            elsif state.starting?
+              @running_since = nil
+            end
             true
           end
           return unless changed
@@ -93,14 +131,34 @@ module LavinMQ
           stop
         end
 
+        private def reset_failures? : Bool
+          if rs = @running_since
+            (Time.instant - rs) >= Math.min(@upstream.reconnect_delay, 5.seconds)
+          else
+            false
+          end
+        end
+
+        private def advance_reconnect(consecutive_failures : Int32) : Int32
+          failures = reset_failures? ? 0 : consecutive_failures + 1
+          if @upstream.uris.size > 1 && failures < @upstream.uris.size
+            Fiber.yield
+            failures
+          else
+            wait_before_reconnect
+            0
+          end
+        end
+
         private def run_loop
+          consecutive_failures = 0
           loop do
             break if stop_link?
             state(State::Starting)
             start_link
             break if stop_link?
             state(State::Stopped)
-            wait_before_reconnect
+            consecutive_failures = advance_reconnect(consecutive_failures)
             break if stop_link?
             @log.info { "Federation try reconnect" }
           rescue ex
@@ -108,7 +166,7 @@ module LavinMQ
             @log.info { "Federation link state=#{@state} error=#{ex.inspect}" }
             state(State::Stopped)
             @error = ex.message
-            wait_before_reconnect
+            consecutive_failures = advance_reconnect(consecutive_failures)
             break if stop_link?
             @log.info { "Federation try reconnect" }
           end
@@ -121,13 +179,17 @@ module LavinMQ
         end
 
         private def wait_before_reconnect
+          deadline = Time.instant + @upstream.reconnect_delay
           loop do
+            break if stop_link?
+            remaining = deadline - Time.instant
+            break if remaining <= Time::Span.zero
             select
-            when timeout @upstream.reconnect_delay
+            when timeout remaining
               @log.debug { "#wait_before_reconnect timeout after #{@upstream.reconnect_delay}" }
               break
             when event = @state_changed.receive?
-              break if stop_link?(event)
+              break if stop_link?(event) || stop_link?
               @log.debug do
                 "#wait_before_reconnect @state_changed.received? triggerd " \
                 "@state_changed.closed?=#{@state_changed.closed?}"
@@ -181,7 +243,7 @@ module LavinMQ
         private def setup_connection(&)
           return if @state.in?(State::Terminated, State::Terminating)
           @upstream_connection.try &.close
-          upstream_uri = named_uri(@upstream.uri)
+          upstream_uri = named_uri(next_uri)
           params = upstream_uri.query_params
           params["product"] = "LavinMQ"
           params["product_version"] = LavinMQ::VERSION.to_s
@@ -305,7 +367,7 @@ module LavinMQ
             @last_changed = RoughTime.unix_ms
             headers, received_from = received_from_header(msg)
             received_from << ::AMQP::Client::Arguments.new({
-              "uri"         => @scrubbed_uri,
+              "uri"         => scrubbed_uri,
               "queue"       => queue.name,
               "redelivered" => msg.redelivered,
             })
@@ -377,7 +439,7 @@ module LavinMQ
 
       class ExchangeLink < Link
         @consumer_ex : ::AMQP::Client::Exchange?
-        getter federated_ex, upstream_q
+        getter federated_ex, upstream_q : String
 
         def initialize(@upstream : Upstream, @federated_ex : AMQP::Exchange, @upstream_q : String,
                        @upstream_exchange : String)
@@ -440,22 +502,38 @@ module LavinMQ
 
         def delete
           stop
+          if done = @run_loop_done
+            select
+            when done.receive?
+            when timeout(2.seconds)
+            end
+          end
           cleanup
         end
 
         private def cleanup
-          upstream_uri = @upstream.uri.dup
-          params = upstream_uri.query_params
-          params["name"] ||= "Federation link cleanup: #{@upstream.name}/#{name}"
-          params["product"] = "LavinMQ"
-          params["product_version"] = LavinMQ::VERSION.to_s
-          upstream_uri.query = params.to_s
-          ::AMQP::Client.start(upstream_uri) do |c|
-            ch = c.channel
-            ch.queue_delete(@upstream_q)
-            ch.exchange_delete(@upstream_q)
-          rescue ex : ::AMQP::Client::Error
-            @log.warn { "Failed to clean up upstream resources: #{ex.message}" }
+          active = current_uri
+          uris = [active] + @upstream.uris.reject { |u| u == active }
+          uris.each do |uri|
+            upstream_uri = uri.dup
+            params = upstream_uri.query_params
+            params["name"] ||= "Federation link cleanup: #{@upstream.name}/#{name}"
+            params["product"] = "LavinMQ"
+            params["product_version"] = LavinMQ::VERSION.to_s
+            upstream_uri.query = params.to_s
+            begin
+              ::AMQP::Client.start(upstream_uri) do |c|
+                ch = c.channel
+                ch.queue_delete(@upstream_q)
+                ch.exchange_delete(@upstream_q)
+              end
+              return
+            rescue ex : ::AMQP::Client::Channel::ClosedException
+              @log.warn { "Failed to clean up upstream resources: #{ex.message}" }
+              return
+            rescue ex : ::AMQP::Client::Error | IO::Error | OpenSSL::Error
+              @log.warn { "Failed to connect to #{scrub_uri(uri)} for cleanup: #{ex.message}" }
+            end
           end
         rescue e
           @log.warn(e) { "cleanup interrupted " }
@@ -503,7 +581,7 @@ module LavinMQ
         end
 
         private def start_link
-          @upstream.vhost.upstreams.await_pending_deletes(@upstream.uri, @upstream_q)
+          @upstream.vhost.upstreams.await_pending_deletes(@upstream.uris, @upstream_q)
           setup_connection do |upstream_connection|
             upstream_channel, upstream_q = setup(upstream_connection)
             upstream_channel.prefetch(count: @upstream.prefetch)
@@ -527,7 +605,7 @@ module LavinMQ
           @last_changed = RoughTime.unix_ms
           headers, received_from = received_from_header(msg)
           received_from << ::AMQP::Client::Arguments.new({
-            "uri"         => @scrubbed_uri,
+            "uri"         => scrubbed_uri,
             "exchange"    => @upstream_exchange,
             "redelivered" => msg.redelivered,
           })

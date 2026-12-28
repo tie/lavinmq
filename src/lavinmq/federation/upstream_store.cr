@@ -8,9 +8,51 @@ module LavinMQ
       Log          = LavinMQ::Log.for "federation.upstream_store"
       STOP_TIMEOUT = 5.seconds
 
-      # A retired exchange link, the broker and queue its delete removes, and
-      # the channel closed once the delete is done
-      alias PendingDelete = {Upstream::ExchangeLink, {String, String}, Channel(Nil)}
+      # A retired exchange link, all broker/queue keys its delete may touch,
+      # and the channel closed once the delete is done
+      alias PendingDelete = {Upstream::ExchangeLink, Array({String, String}), Channel(Nil)}
+
+      def self.parse_uris(raw : JSON::Any?) : Array(URI)
+        raise ArgumentError.new("Field 'uri' is required") unless raw
+        raw_list = case val = raw.raw
+                   when String
+                     [val]
+                   when Array
+                     raise ArgumentError.new("Field 'uri' must not be empty") if val.empty?
+                     val.map do |item|
+                       item.as_s? || raise ArgumentError.new("Each entry in 'uri' must be a string")
+                     end
+                   else
+                     raise ArgumentError.new("Field 'uri' must be a string or an array of strings")
+                   end
+        raw_list.map do |str|
+          raise ArgumentError.new("Upstream URI must not be empty") if str.strip.empty?
+          uri = URI.parse(str)
+          unless uri.scheme.in?("amqp", "amqps")
+            raise ArgumentError.new("Unsupported upstream URI scheme '#{uri.scheme}'")
+          end
+          uri
+        end
+      end
+
+      def self.validate_config!(component : String, value : JSON::Any) : Nil
+        case component
+        when VHost::FEDERATION_UPSTREAM
+          hash = value.as_h? || raise ArgumentError.new("Federation upstream value must be an object")
+          parse_uris(hash["uri"]?)
+        when VHost::FEDERATION_UPSTREAM_SET
+          arr = value.as_a? || raise ArgumentError.new("Federation upstream set value must be an array")
+          arr.each do |entry|
+            h = entry.as_h? || raise ArgumentError.new("Each entry in a federation-upstream-set must be an object")
+            unless h["upstream"]?.try(&.as_s?)
+              raise ArgumentError.new("Each entry in a federation-upstream-set must have a string 'upstream'")
+            end
+            if (raw_uri = h["uri"]?) && !raw_uri.raw.nil?
+              parse_uris(raw_uri)
+            end
+          end
+        end
+      end
 
       # The links a change took out of the store. Stopping them waits for the
       # upstream and deleting connects to it, so both happen once the lock is
@@ -48,7 +90,7 @@ module LavinMQ
       end
 
       private def do_create_upstream(name, config, retired)
-        uri = config["uri"].to_s
+        uris = UpstreamStore.parse_uris(config["uri"]?)
         prefetch = config["prefetch-count"]?.try(&.as_i.to_u16) || DEFAULT_PREFETCH
         reconnect_delay = config["reconnect-delay"]?.try(&.as_i?).try &.seconds || DEFAULT_RECONNECT_DELAY
         ack_mode_str = config["ack-mode"]?.try(&.as_s.delete("-")).to_s
@@ -61,12 +103,12 @@ module LavinMQ
         # trust_user_id
         queue = config["queue"]?.try(&.as_s)
         old = @upstreams[name]?
-        if old && same_resources?(old, uri, exchange, queue, expires, msg_ttl, max_hops)
+        if old && same_resources?(old, uris, exchange, queue, expires, msg_ttl, max_hops)
           close_upstream(name, retired)
         else
           do_delete_upstream(name, retired)
         end
-        @upstreams[name] = Upstream.new(@vhost, name, uri, exchange, queue, ack_mode, expires,
+        @upstreams[name] = Upstream.new(@vhost, name, uris, exchange, queue, ack_mode, expires,
           max_hops, msg_ttl, prefetch, reconnect_delay, consumer_tag)
         rebuild_sets_with(name, retired)
         @log.info { "Upstream '#{name}' created" }
@@ -95,7 +137,7 @@ module LavinMQ
 
       private def do_delete_upstream(name, retired)
         remove_upstream(name) do |upstream|
-          upstream.take_links.each { |link| retire(link, upstream.uri, retired) }
+          upstream.take_links.each { |link| retire(link, upstream.uris, retired) }
         end
       end
 
@@ -117,13 +159,19 @@ module LavinMQ
       # Whether the resources on the upstream broker can be reused: the
       # settings that name them, plus the declare arguments that a passive
       # re-declare would silently ignore
-      private def same_resources?(old : Upstream, uri, exchange, queue, expires, msg_ttl, max_hops) : Bool
-        same_broker?(old.uri, URI.parse(uri)) && old.exchange == exchange && old.queue == queue &&
+      private def same_resources?(old : Upstream, uris : Array(URI), exchange, queue, expires, msg_ttl, max_hops) : Bool
+        same_brokers?(old.uris, uris) && old.exchange == exchange && old.queue == queue &&
           old.expires == expires && old.msg_ttl == msg_ttl && old.max_hops == max_hops
       end
 
-      private def same_broker?(a : URI, b : URI) : Bool
-        broker_id(a) == broker_id(b)
+      # All URIs in an upstream represent nodes of the same cluster, so any
+      # overlap (e.g. rolling node add/remove/reorder) reuses upstream resources.
+      private def same_brokers?(a : Array(URI), b : Array(URI)) : Bool
+        !(broker_ids(a) & broker_ids(b)).empty?
+      end
+
+      private def broker_ids(uris : Array(URI)) : Set(String)
+        uris.map { |u| broker_id(u) }.to_set
       end
 
       # The broker and vhost a uri points to, as the client defaults them.
@@ -131,7 +179,8 @@ module LavinMQ
       # declare
       private def broker_id(uri : URI) : String
         port = uri.port || (uri.scheme == "amqps" ? 5671 : 5672)
-        "#{uri.scheme}://#{uri.host}:#{port}#{uri.path.presence || "/"}"
+        host = uri.host.try(&.downcase) || ""
+        "#{uri.scheme}://#{host}:#{port}#{uri.path.presence || "/"}"
       end
 
       private def close_upstream(name, retired)
@@ -164,7 +213,7 @@ module LavinMQ
         end
         each_linked_upstream do |linked|
           next if desired.any? &.same?(linked)
-          linked.unlink(resource).try { |link| retire(link, linked.uri, retired) }
+          linked.unlink(resource).try { |link| retire(link, linked.uris, retired) }
         end
         desired.each &.link(resource)
       end
@@ -172,7 +221,7 @@ module LavinMQ
       def stop_link(resource : AMQP::Queue | Exchange)
         change do |retired|
           each_linked_upstream do |upstream|
-            upstream.unlink(resource).try { |link| retire(link, upstream.uri, retired) }
+            upstream.unlink(resource).try { |link| retire(link, upstream.uris, retired) }
           end
         end
       end
@@ -220,7 +269,9 @@ module LavinMQ
           end
           if cfg.as_h.keys.size > 1
             upstream = upstream.dup
-            cfg["uri"]?.try { |p| upstream.uri = URI.parse(p.as_s) }
+            if (raw_uri = cfg["uri"]?) && !raw_uri.raw.nil?
+              upstream.uris = UpstreamStore.parse_uris(raw_uri)
+            end
             cfg["prefetch-count"]?.try { |p| upstream.prefetch = p.as_i.to_u16 }
             cfg["reconnect-delay"]?.try { |p| upstream.reconnect_delay = p.as_i.seconds }
             ack_mode_str = cfg["ack-mode"]?.try(&.as_s.delete("-")).to_s
@@ -250,7 +301,7 @@ module LavinMQ
             if link.is_a?(Upstream::ExchangeLink) && resources_reused?(link, old, upstreams)
               retired.stops << link
             else
-              retire(link, old.uri, retired)
+              retire(link, old.uris, retired)
             end
           end
         end
@@ -260,7 +311,7 @@ module LavinMQ
       # passive re-declare would silently ignore
       private def resources_reused?(link : Upstream::ExchangeLink, old : Upstream, upstreams : Array(Upstream)) : Bool
         upstreams.any? do |u|
-          same_broker?(u.uri, old.uri) &&
+          same_brokers?(u.uris, old.uris) &&
             u.upstream_queue_name(link.federated_ex) == link.upstream_q &&
             u.expires == old.expires && u.msg_ttl == old.msg_ttl && u.max_hops == old.max_hops
         end
@@ -283,12 +334,22 @@ module LavinMQ
         end
       end
 
-      # Waits for deletes in flight of this queue on this broker, so a link
-      # never declares resources that a retired link is about to remove
+      # Waits for deletes in flight of this queue on any of these brokers, so
+      # a link never declares resources that a retired link is about to remove
+      def await_pending_deletes(uris : Array(URI), queue : String) : Nil
+        keys = Array({String, String}).new; broker_ids(uris).each { |bid| keys << {bid, queue} }
+        pending = @change_lock.synchronize do
+          channels = Set(Channel(Nil)).new
+          keys.each do |key|
+            @pending_deletes[key]?.try &.each { |ch| channels << ch }
+          end
+          channels
+        end
+        pending.each(&.receive?)
+      end
+
       def await_pending_deletes(uri : URI, queue : String) : Nil
-        key = {broker_id(uri), queue}
-        pending = @change_lock.synchronize { @pending_deletes[key]?.try &.dup }
-        pending.try &.each(&.receive?)
+        await_pending_deletes([uri], queue)
       end
 
       # Applies a change under the lock, then stops the links it took out of
@@ -303,15 +364,17 @@ module LavinMQ
       # Queues a link the store no longer owns for a stop. An exchange link's
       # upstream resources are deleted too, and links declaring the same queue
       # wait for that (see #await_pending_deletes)
-      private def retire(link : Upstream::Link, uri : URI, retired : Retired)
+      private def retire(link : Upstream::Link, uris : Array(URI), retired : Retired)
         unless link.is_a?(Upstream::ExchangeLink)
           retired.stops << link
           return
         end
-        key = {broker_id(uri), link.upstream_q}
+        keys = Array({String, String}).new; broker_ids(uris).each { |bid| keys << {bid, link.upstream_q} }
         done = Channel(Nil).new
-        (@pending_deletes[key] ||= Array(Channel(Nil)).new) << done
-        retired.deletes << {link, key, done}
+        keys.each do |key|
+          (@pending_deletes[key] ||= Array(Channel(Nil)).new) << done
+        end
+        retired.deletes << {link, keys, done}
       end
 
       private def finish(retired : Retired)
@@ -321,15 +384,18 @@ module LavinMQ
             link.wait_stopped
           end
         end
-        retired.deletes.each do |link, key, done|
-          in_flight("Federation cleanup vhost=#{@vhost.name} queue=#{key[1]}") do
+        retired.deletes.each do |link, keys, done|
+          queue_name = keys.first?.try(&.[1]) || link.upstream_q
+          in_flight("Federation cleanup vhost=#{@vhost.name} queue=#{queue_name}") do
             begin
               link.delete
             ensure
               @change_lock.synchronize do
-                if pending = @pending_deletes[key]?
-                  pending.delete(done)
-                  @pending_deletes.delete(key) if pending.empty?
+                keys.each do |key|
+                  if pending = @pending_deletes[key]?
+                    pending.delete(done)
+                    @pending_deletes.delete(key) if pending.empty?
+                  end
                 end
               end
               done.close

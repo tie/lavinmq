@@ -82,10 +82,17 @@ module LavinMQ
             unless value
               bad_request(context, "Field 'value' is required")
             end
-            if component == "shovel"
+            case component
+            when "shovel"
               begin
                 Shovel::Store.validate_config!(value, context.user)
               rescue ex : Shovel::ConfigError
+                bad_request(context, ex.message)
+              end
+            when VHost::FEDERATION_UPSTREAM, VHost::FEDERATION_UPSTREAM_SET
+              begin
+                Federation::UpstreamStore.validate_config!(component, value)
+              rescue ex : ArgumentError | TypeCastError
                 bad_request(context, ex.message)
               end
             end
