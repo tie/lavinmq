@@ -20,6 +20,7 @@ module LavinMQ
         @upstream_channel : ::AMQP::Client::Channel?
         @metadata : ::Log::Metadata
         @state_changed = Channel(State?).new
+        @stopping = BoolChannel.new(false)
         @state_lock = Mutex.new
         @run_loop_done : Channel(Nil)?
 
@@ -82,6 +83,7 @@ module LavinMQ
         # Use on broker shutdown — the upstream queue/exchange must survive a
         # restart so buffered messages aren't lost.
         def stop
+          @stopping.set(true)
           state(State::Terminating)
           @upstream_connection.try &.close
         end
@@ -143,13 +145,55 @@ module LavinMQ
 
         private def federate(msg, exchange, routing_key, *, immediate = false) : Bool
           @log.debug { "Federating routing_key=#{routing_key} exchange=#{exchange}" }
-          @upstream.vhost.publish(
-            Message.new(
-              RoughTime.unix_ms, exchange, routing_key, msg.properties,
-              msg.body_io.bytesize.to_u64, msg.body_io,
-            ),
-            immediate
-          ).routed?
+          downstream_msg = Message.new(
+            RoughTime.unix_ms, exchange, routing_key, msg.properties,
+            msg.body_io.bytesize.to_u64, msg.body_io,
+          )
+          downstream_msg.needs_sync = @upstream.ack_mode.on_confirm?
+          @upstream.vhost.publish(downstream_msg, immediate).routed?
+        end
+
+        # Waits for Persister fsync + ISR replication before acking upstream
+        # in AckMode::OnConfirm (fixes premature upstream acks on crash/failover).
+        private class ConfirmWaiter
+          include Persister::ConfirmTarget
+
+          @confirmed = ::Channel(UInt64).new(1)
+          @highest = Atomic(UInt64).new(0_u64)
+          @seq = 0_u64
+
+          def enqueue_confirm_ack(msgid : UInt64) : Nil
+            loop do
+              cur = @highest.get(:relaxed)
+              break if msgid <= cur
+              break if @highest.compare_and_set(cur, msgid)[1]
+            end
+            Persister::ConfirmTarget.offer(@confirmed, msgid)
+          end
+
+          def await(persister : Persister, stop_ch : BoolChannel? = nil) : Bool
+            @seq &+= 1_u64
+            target = @seq
+            return false unless persister.enqueue_ack(self, target)
+            while @highest.get(:acquire) < target
+              if stop_ch
+                select
+                when id = @confirmed.receive?
+                  return false unless id
+                when stop_ch.when_true.receive?
+                  return false
+                end
+              else
+                id = @confirmed.receive?
+                return false unless id
+              end
+            end
+            true
+          end
+
+          def close : Nil
+            @confirmed.close
+          end
         end
 
         private def try_passive(client, ch = nil, &)
@@ -510,20 +554,25 @@ module LavinMQ
             no_ack = @upstream.ack_mode.no_ack?
             state(State::Running)
             return if stop_link?
-            upstream_q.subscribe(no_ack: no_ack, tag: @upstream.consumer_tag, block: true) do |msg|
-              if should_forward?(msg.properties.headers)
-                federate_to_downstream_exchange(msg)
-              else
-                @log.debug { "Skipping message, max hops reached" }
-                msg.ack
+            confirm_waiter = ConfirmWaiter.new
+            begin
+              upstream_q.subscribe(no_ack: no_ack, tag: @upstream.consumer_tag, block: true) do |msg|
+                if should_forward?(msg.properties.headers)
+                  federate_to_downstream_exchange(msg, confirm_waiter)
+                else
+                  @log.debug { "Skipping message, max hops reached" }
+                  msg.ack unless no_ack
+                end
               end
+            ensure
+              confirm_waiter.close
             end
           ensure
             @consumer_ex = nil
           end
         end
 
-        private def federate_to_downstream_exchange(msg)
+        private def federate_to_downstream_exchange(msg, confirm_waiter : ConfirmWaiter)
           @last_changed = RoughTime.unix_ms
           headers, received_from = received_from_header(msg)
           received_from << ::AMQP::Client::Arguments.new({
@@ -535,8 +584,13 @@ module LavinMQ
           msg.properties.headers = headers
           # Because we publish with immediate false we'll always get a succesful
           # return and never gets a reason to reject and requeue
-          federate(msg, @federated_ex.name, msg.routing_key, immediate: false)
-          msg.ack unless @upstream.ack_mode.no_ack?
+          routed = federate(msg, @federated_ex.name, msg.routing_key, immediate: false)
+          unless @upstream.ack_mode.no_ack?
+            if routed && @upstream.ack_mode.on_confirm?
+              return unless confirm_waiter.await(@upstream.vhost.persister, @stopping)
+            end
+            msg.ack
+          end
         end
 
         # This methods returns a tuple where the first element is a boolean

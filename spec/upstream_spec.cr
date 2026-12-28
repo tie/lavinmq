@@ -870,6 +870,7 @@ describe LavinMQ::Federation::Upstream do
 
             upstream_ex.publish_confirm "msg1", "rk1"
             msgs.should be_receiving "msg1"
+            wait_for { us_queue.unacked_count == 0 }
 
             upstream_vhost.each_connection do |conn|
               next unless conn.client_name.starts_with?("Federation link")
@@ -2382,6 +2383,36 @@ describe LavinMQ::Federation::Upstream do
           gate.close
           wait_for { link.state.terminated? }
         end
+      end
+    end
+  end
+
+  describe "AckMode::OnConfirm durability" do
+    it "unblocks ExchangeLink#stop immediately when Persister drain is held under on-confirm" do
+      with_amqp_server do |s|
+        vhost = s.vhosts["/"]
+        vhost.declare_exchange("ex_stop_up", "direct", true, false)
+        vhost.declare_exchange("ex_stop_down", "direct", true, false)
+        vhost.declare_queue("ex_stop_q", true, false)
+        vhost.bind_queue("ex_stop_q", "ex_stop_down", "rk")
+        upstream = LavinMQ::Federation::Upstream.new(
+          vhost, "ex-stop-confirm", s.amqp_server.url, "ex_stop_up", nil,
+          ack_mode: LavinMQ::Federation::AckMode::OnConfirm
+        )
+        link = upstream.link(vhost.exchange("ex_stop_down"))
+        wait_for { link.state.running? }
+
+        with_drain_held do
+          with_channel(s) do |ch|
+            ch.basic_publish("msg", "ex_stop_up", "rk")
+          end
+          wait_for { vhost.queue("ex_stop_q").message_count == 1 }
+          link.stop
+          link.wait_stopped
+          link.state.terminated?.should be_true
+        end
+      ensure
+        upstream.try &.close
       end
     end
   end
