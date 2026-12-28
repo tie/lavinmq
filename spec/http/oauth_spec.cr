@@ -84,6 +84,47 @@ def start_stub_idp(&block : ::HTTP::Server::Context ->) : {::HTTP::Server, Socke
   {server, addr}
 end
 
+lib TestOAuthLibCrypto
+  fun pem_read_bio_privkey = PEM_read_bio_PrivateKey(bio : LibCrypto::Bio*, x : LibCrypto::EVP_PKEY*, cb : Void*, u : Void*) : LibCrypto::EVP_PKEY
+  fun pem_write_bio_pubkey = PEM_write_bio_PUBKEY(bio : LibCrypto::Bio*, pkey : LibCrypto::EVP_PKEY) : Int32
+  fun evp_digestsign_init = EVP_DigestSignInit(ctx : LibCrypto::EVP_MD_CTX, pctx : LibCrypto::EVP_PKEY_CTX*, type : LibCrypto::EVP_MD, e : Void*, pkey : LibCrypto::EVP_PKEY) : Int32
+  fun evp_digestsign = EVP_DigestSign(ctx : LibCrypto::EVP_MD_CTX, sigret : UInt8*, siglen : LibC::SizeT*, tbs : UInt8*, tbslen : LibC::SizeT) : Int32
+end
+
+def test_oauth_load_keypair : {LibCrypto::EVP_PKEY, String}
+  pem = File.read("spec/resources/server_key.pem")
+  bio = LibCrypto.BIO_new(LibCrypto.bio_s_mem)
+  LibCrypto.bio_write(bio, pem.to_unsafe, pem.bytesize)
+  pkey = TestOAuthLibCrypto.pem_read_bio_privkey(bio, nil, nil, nil)
+  LibCrypto.BIO_free(bio)
+  raise "failed to load test private key" if pkey.null?
+
+  pub_bio = LibCrypto.BIO_new(LibCrypto.bio_s_mem)
+  TestOAuthLibCrypto.pem_write_bio_pubkey(pub_bio, pkey)
+  buf = Bytes.new(4096)
+  len = LibCrypto.bio_read(pub_bio, buf.to_unsafe, buf.size)
+  LibCrypto.BIO_free(pub_bio)
+  {pkey, String.new(buf[0, len])}
+end
+
+def test_oauth_sign_rs256(pkey : LibCrypto::EVP_PKEY, payload, kid : String = "k1") : String
+  header = Base64.urlsafe_encode(%({"alg":"RS256","typ":"JWT","kid":"#{kid}"}), padding: false)
+  body = Base64.urlsafe_encode(payload.to_json, padding: false)
+  signing_input = "#{header}.#{body}"
+
+  md_ctx = LibCrypto.evp_md_ctx_new
+  begin
+    TestOAuthLibCrypto.evp_digestsign_init(md_ctx, nil, LibCrypto.evp_sha256, nil, pkey).should eq 1
+    siglen = LibC::SizeT.new(0)
+    TestOAuthLibCrypto.evp_digestsign(md_ctx, Pointer(UInt8).null, pointerof(siglen), signing_input.to_unsafe, signing_input.bytesize).should eq 1
+    sig = Bytes.new(siglen.to_i)
+    TestOAuthLibCrypto.evp_digestsign(md_ctx, sig.to_unsafe, pointerof(siglen), signing_input.to_unsafe, signing_input.bytesize).should eq 1
+    "#{signing_input}.#{Base64.urlsafe_encode(sig[0, siglen.to_i], padding: false)}"
+  ensure
+    LibCrypto.evp_md_ctx_free(md_ctx)
+  end
+end
+
 describe "OAuth2" do
   describe "OAuthController when management UI SSO is not configured" do
     it "GET /oauth/authorize returns 503" do
@@ -678,6 +719,328 @@ describe "OAuth2" do
         identity_cleared = set_cookies.any? { |c| c.starts_with?("m=;") && c.downcase.includes?("max-age=0") }
         token_cleared.should be_true
         identity_cleared.should be_true
+      end
+    end
+  end
+
+  describe "OAuthController OIDC id_token fallback" do
+    it "falls back to id_token when access_token is opaque, validates aud against client_id, and authenticates /api/whoami" do
+      pkey, pub_pem = test_oauth_load_keypair
+      exp = (Time.utc + 10.minutes).to_unix
+      id_token = test_oauth_sign_rs256(pkey, {
+        "iss"   => "https://idp.example.com",
+        "sub"   => "oidc-user",
+        "aud"   => "test-client",
+        "nonce" => "n-123",
+        "exp"   => exp,
+        "scope" => "tag:administrator",
+      })
+
+      idp_server, idp_addr = start_stub_idp do |ctx|
+        ctx.response.content_type = "application/json"
+        ctx.response.print({access_token: "opaque-token", id_token: id_token, expires_in: 3600}.to_json)
+      end
+      begin
+        LavinMQ::Config.instance.oauth_client_id = "test-client"
+        LavinMQ::Config.instance.oauth_issuer_url = URI.parse("https://idp.example.com")
+        LavinMQ::Config.instance.oauth_mgmt_base_url = URI.parse("https://localhost:15672")
+        LavinMQ::Config.instance.oauth_audience = "lavinmq-api" # distinct from client_id!
+
+        provider = LavinMQ::OAuthProviderConfig.new(
+          URI.parse("https://idp.example.com"),
+          audience: "lavinmq-api",
+          verify_aud: true
+        )
+        oidc = LavinMQ::Auth::JWT::JWKSFetcher::OIDCConfiguration.new(
+          issuer: "https://idp.example.com",
+          jwks_uri: "http://#{idp_addr}/jwks",
+          token_endpoint: "http://#{idp_addr}/token")
+        fetcher = SeedableJWKSFetcher.new(oidc, {"k1" => pub_pem})
+        verifier = LavinMQ::Auth::JWT::TokenVerifier.new(provider, fetcher)
+        chain = LavinMQ::Auth::Chain.new([LavinMQ::Auth::OAuthAuthenticator.new(verifier)] of LavinMQ::Auth::Authenticator)
+
+        with_http_server(authenticator: chain) do |http, _|
+          headers = ::HTTP::Headers{"Cookie" => "oauth_state=st1:ver1:n-123"}
+          resp = ::HTTP::Client.get(http.test_uri("/oauth/callback?state=st1&code=code1"), headers: headers)
+          resp.status_code.should eq 302
+          resp.headers["Location"].should eq ".."
+
+          cookies = resp.headers.get?("Set-Cookie") || [] of String
+          tok_cookie = cookies.find(&.starts_with?("oauth_token=#{id_token};")).should_not be_nil
+          tok_cookie.downcase.should match(/max-age=(59\d|600)/)
+
+          # Subsequent API request authenticates with the id_token cookie even when oauth_audience != client_id
+          api_resp = ::HTTP::Client.get(http.test_uri("/api/whoami"),
+            headers: ::HTTP::Headers{"Cookie" => "oauth_token=#{id_token}"})
+          api_resp.status_code.should eq 200
+          JSON.parse(api_resp.body)["name"].as_s.should eq "oidc-user"
+        end
+      ensure
+        LavinMQ::Config.instance.oauth_audience = nil
+        idp_server.close
+        LibCrypto.evp_pkey_free(pkey)
+      end
+    end
+
+    it "falls back to id_token when JWT access_token has no management tags, and prefers access_token when it has tags" do
+      pkey, pub_pem = test_oauth_load_keypair
+      exp = (Time.utc + 10.minutes).to_unix
+      tagless_access = test_oauth_sign_rs256(pkey, {
+        "iss" => "https://idp.example.com",
+        "sub" => "access-user",
+        "aud" => "lavinmq",
+        "exp" => exp,
+      })
+      tagged_access = test_oauth_sign_rs256(pkey, {
+        "iss"   => "https://idp.example.com",
+        "sub"   => "access-admin",
+        "aud"   => "lavinmq",
+        "exp"   => exp,
+        "scope" => "tag:administrator",
+      })
+      id_token = test_oauth_sign_rs256(pkey, {
+        "iss"   => "https://idp.example.com",
+        "sub"   => "id-admin",
+        "aud"   => ["test-client", "extra-aud"],
+        "azp"   => "test-client",
+        "nonce" => "n-multi",
+        "exp"   => exp,
+        "scope" => "tag:administrator",
+      })
+
+      mode = "tagless"
+      idp_server, idp_addr = start_stub_idp do |ctx|
+        ctx.response.content_type = "application/json"
+        at = mode == "tagless" ? tagless_access : tagged_access
+        ctx.response.print({access_token: at, id_token: id_token, expires_in: 600}.to_json)
+      end
+      begin
+        LavinMQ::Config.instance.oauth_client_id = "test-client"
+        LavinMQ::Config.instance.oauth_issuer_url = URI.parse("https://idp.example.com")
+        LavinMQ::Config.instance.oauth_mgmt_base_url = URI.parse("https://localhost:15672")
+
+        provider = LavinMQ::OAuthProviderConfig.new(
+          URI.parse("https://idp.example.com"),
+          audience: "lavinmq",
+          verify_aud: true
+        )
+        oidc = LavinMQ::Auth::JWT::JWKSFetcher::OIDCConfiguration.new(
+          issuer: "https://idp.example.com",
+          jwks_uri: "http://#{idp_addr}/jwks",
+          token_endpoint: "http://#{idp_addr}/token")
+        fetcher = SeedableJWKSFetcher.new(oidc, {"k1" => pub_pem})
+        verifier = LavinMQ::Auth::JWT::TokenVerifier.new(provider, fetcher)
+        chain = LavinMQ::Auth::Chain.new([LavinMQ::Auth::OAuthAuthenticator.new(verifier)] of LavinMQ::Auth::Authenticator)
+
+        with_http_server(authenticator: chain) do |http, _|
+          # Tagless access_token -> falls back to multi-aud id_token with matching azp
+          resp = ::HTTP::Client.get(http.test_uri("/oauth/callback?state=s1&code=c1"),
+            headers: ::HTTP::Headers{"Cookie" => "oauth_state=s1:v1:n-multi"})
+          resp.status_code.should eq 302
+          resp.headers["Location"].should eq ".."
+          cookies = resp.headers.get?("Set-Cookie") || [] of String
+          cookies.any?(&.starts_with?("oauth_token=#{id_token};")).should be_true
+
+          # Tagged access_token -> uses access_token directly
+          mode = "tagged"
+          resp2 = ::HTTP::Client.get(http.test_uri("/oauth/callback?state=s2&code=c2"),
+            headers: ::HTTP::Headers{"Cookie" => "oauth_state=s2:v2:n-multi"})
+          resp2.status_code.should eq 302
+          resp2.headers["Location"].should eq ".."
+          cookies2 = resp2.headers.get?("Set-Cookie") || [] of String
+          cookies2.any?(&.starts_with?("oauth_token=#{tagged_access};")).should be_true
+        end
+      ensure
+        idp_server.close
+        LibCrypto.evp_pkey_free(pkey)
+      end
+    end
+
+    it "rejects id_token with nonce mismatch, missing azp on multi-aud, or empty id_token" do
+      pkey, pub_pem = test_oauth_load_keypair
+      exp = (Time.utc + 10.minutes).to_unix
+      bad_nonce_token = test_oauth_sign_rs256(pkey, {
+        "iss"   => "https://idp.example.com",
+        "sub"   => "oidc-user",
+        "aud"   => "test-client",
+        "nonce" => "wrong-nonce",
+        "exp"   => exp,
+        "scope" => "tag:administrator",
+      })
+      missing_azp_token = test_oauth_sign_rs256(pkey, {
+        "iss"   => "https://idp.example.com",
+        "sub"   => "oidc-user",
+        "aud"   => ["test-client", "other-client"],
+        "nonce" => "expected-nonce",
+        "exp"   => exp,
+        "scope" => "tag:administrator",
+      })
+
+      returned_id_token = bad_nonce_token
+      idp_server, idp_addr = start_stub_idp do |ctx|
+        ctx.response.content_type = "application/json"
+        ctx.response.print({access_token: "opaque", id_token: returned_id_token, expires_in: 600}.to_json)
+      end
+      begin
+        LavinMQ::Config.instance.oauth_client_id = "test-client"
+        LavinMQ::Config.instance.oauth_issuer_url = URI.parse("https://idp.example.com")
+        LavinMQ::Config.instance.oauth_mgmt_base_url = URI.parse("https://localhost:15672")
+
+        oidc = LavinMQ::Auth::JWT::JWKSFetcher::OIDCConfiguration.new(
+          issuer: "https://idp.example.com",
+          jwks_uri: "http://#{idp_addr}/jwks",
+          token_endpoint: "http://#{idp_addr}/token")
+        chain = build_oauth_chain(oidc, {"k1" => pub_pem})
+
+        with_http_server(authenticator: chain) do |http, _|
+          headers = ::HTTP::Headers{"Cookie" => "oauth_state=st1:ver1:expected-nonce"}
+
+          # Nonce mismatch rejected
+          r1 = ::HTTP::Client.get(http.test_uri("/oauth/callback?state=st1&code=c1"), headers: headers)
+          r1.status_code.should eq 302
+          r1.headers["Location"].should contain("Token%20validation%20failed")
+
+          # Missing azp with multi-aud rejected
+          returned_id_token = missing_azp_token
+          r2 = ::HTTP::Client.get(http.test_uri("/oauth/callback?state=st1&code=c2"), headers: headers)
+          r2.status_code.should eq 302
+          r2.headers["Location"].should contain("Token%20validation%20failed")
+
+          # Empty id_token rejected
+          returned_id_token = ""
+          r3 = ::HTTP::Client.get(http.test_uri("/oauth/callback?state=st1&code=c3"), headers: headers)
+          r3.status_code.should eq 302
+          r3.headers["Location"].should contain("Token%20validation%20failed")
+        end
+      ensure
+        idp_server.close
+        LibCrypto.evp_pkey_free(pkey)
+      end
+    end
+
+    it "clamps short positive id_token lifetime to at least Max-Age=1 instead of deleting the cookie" do
+      RoughTime.paused do |t|
+        pkey, pub_pem = test_oauth_load_keypair
+        exp = RoughTime.utc.to_unix + 2
+        t.travel((Time.unix(exp) - RoughTime.utc) - 500.milliseconds)
+        short_id_token = test_oauth_sign_rs256(pkey, {
+          "iss"   => "https://idp.example.com",
+          "sub"   => "short-user",
+          "aud"   => "test-client",
+          "nonce" => "n-short",
+          "exp"   => exp,
+          "scope" => "tag:administrator",
+        })
+        idp_server, idp_addr = start_stub_idp do |ctx|
+          ctx.response.content_type = "application/json"
+          ctx.response.print({access_token: "opaque", id_token: short_id_token, expires_in: 3600}.to_json)
+        end
+        begin
+          LavinMQ::Config.instance.oauth_client_id = "test-client"
+          LavinMQ::Config.instance.oauth_issuer_url = URI.parse("https://idp.example.com")
+          LavinMQ::Config.instance.oauth_mgmt_base_url = URI.parse("https://localhost:15672")
+
+          oidc = LavinMQ::Auth::JWT::JWKSFetcher::OIDCConfiguration.new(
+            issuer: "https://idp.example.com",
+            jwks_uri: "http://#{idp_addr}/jwks",
+            token_endpoint: "http://#{idp_addr}/token")
+          chain = build_oauth_chain(oidc, {"k1" => pub_pem})
+
+          with_http_server(authenticator: chain) do |http, _|
+            resp = ::HTTP::Client.get(http.test_uri("/oauth/callback?state=s1&code=c1"),
+              headers: ::HTTP::Headers{"Cookie" => "oauth_state=s1:v1:n-short"})
+            resp.status_code.should eq 302
+            resp.headers["Location"].should eq ".."
+            cookies = resp.headers.get?("Set-Cookie") || [] of String
+            tok_cookie = cookies.find { |c| c.starts_with?("oauth_token=#{short_id_token};") }.should_not be_nil
+            tok_cookie.downcase.should_not contain("max-age=0")
+            tok_cookie.downcase.should contain("max-age=1")
+          end
+        ensure
+          idp_server.close
+          LibCrypto.evp_pkey_free(pkey)
+        end
+      end
+    end
+
+    it "rejects id_token fallback when oauth_state cookie omits nonce (2-part cookie)" do
+      pkey, pub_pem = test_oauth_load_keypair
+      id_token = test_oauth_sign_rs256(pkey, {
+        "iss"   => "https://idp.example.com",
+        "sub"   => "alice",
+        "aud"   => "test-client",
+        "nonce" => "any-nonce",
+        "exp"   => (Time.utc + 10.minutes).to_unix,
+        "scope" => "tag:administrator",
+      })
+      idp_server, idp_addr = start_stub_idp do |ctx|
+        ctx.response.content_type = "application/json"
+        ctx.response.print({access_token: "opaque", id_token: id_token, expires_in: 3600}.to_json)
+      end
+      begin
+        LavinMQ::Config.instance.oauth_client_id = "test-client"
+        LavinMQ::Config.instance.oauth_issuer_url = URI.parse("https://idp.example.com")
+        LavinMQ::Config.instance.oauth_mgmt_base_url = URI.parse("https://localhost:15672")
+
+        provider = LavinMQ::OAuthProviderConfig.new(URI.parse("https://idp.example.com"), audience: "lavinmq", verify_aud: true)
+        oidc = LavinMQ::Auth::JWT::JWKSFetcher::OIDCConfiguration.new(
+          issuer: "https://idp.example.com",
+          jwks_uri: "http://#{idp_addr}/jwks",
+          token_endpoint: "http://#{idp_addr}/token")
+        fetcher = SeedableJWKSFetcher.new(oidc, {"k1" => pub_pem})
+        verifier = LavinMQ::Auth::JWT::TokenVerifier.new(provider, fetcher)
+        chain = LavinMQ::Auth::Chain.new([LavinMQ::Auth::OAuthAuthenticator.new(verifier)] of LavinMQ::Auth::Authenticator)
+
+        with_http_server(authenticator: chain) do |http, _|
+          resp = ::HTTP::Client.get(http.test_uri("/oauth/callback?state=s1&code=c1"),
+            headers: ::HTTP::Headers{"Cookie" => "oauth_state=s1:v1"})
+          resp.status_code.should eq 302
+          resp.headers["Location"].should contain("error=Token")
+        end
+      ensure
+        idp_server.close
+        LibCrypto.evp_pkey_free(pkey)
+      end
+    end
+
+    it "rejects single-audience id_token whose azp does not match client_id" do
+      pkey, pub_pem = test_oauth_load_keypair
+      id_token = test_oauth_sign_rs256(pkey, {
+        "iss"   => "https://idp.example.com",
+        "sub"   => "alice",
+        "aud"   => "test-client",
+        "azp"   => "other-client",
+        "nonce" => "n-azp",
+        "exp"   => (Time.utc + 10.minutes).to_unix,
+        "scope" => "tag:administrator",
+      })
+      idp_server, idp_addr = start_stub_idp do |ctx|
+        ctx.response.content_type = "application/json"
+        ctx.response.print({access_token: "opaque", id_token: id_token, expires_in: 3600}.to_json)
+      end
+      begin
+        LavinMQ::Config.instance.oauth_client_id = "test-client"
+        LavinMQ::Config.instance.oauth_issuer_url = URI.parse("https://idp.example.com")
+        LavinMQ::Config.instance.oauth_mgmt_base_url = URI.parse("https://localhost:15672")
+
+        provider = LavinMQ::OAuthProviderConfig.new(URI.parse("https://idp.example.com"), audience: "lavinmq", verify_aud: true)
+        oidc = LavinMQ::Auth::JWT::JWKSFetcher::OIDCConfiguration.new(
+          issuer: "https://idp.example.com",
+          jwks_uri: "http://#{idp_addr}/jwks",
+          token_endpoint: "http://#{idp_addr}/token")
+        fetcher = SeedableJWKSFetcher.new(oidc, {"k1" => pub_pem})
+        verifier = LavinMQ::Auth::JWT::TokenVerifier.new(provider, fetcher)
+        chain = LavinMQ::Auth::Chain.new([LavinMQ::Auth::OAuthAuthenticator.new(verifier)] of LavinMQ::Auth::Authenticator)
+
+        with_http_server(authenticator: chain) do |http, _|
+          resp = ::HTTP::Client.get(http.test_uri("/oauth/callback?state=s1&code=c1"),
+            headers: ::HTTP::Headers{"Cookie" => "oauth_state=s1:v1:n-azp"})
+          resp.status_code.should eq 302
+          resp.headers["Location"].should contain("error=Token")
+        end
+      ensure
+        idp_server.close
+        LibCrypto.evp_pkey_free(pkey)
       end
     end
   end

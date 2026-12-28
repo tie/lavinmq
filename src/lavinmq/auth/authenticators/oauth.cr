@@ -35,6 +35,20 @@ module LavinMQ
         Log.error(exception: ex) { "authentication failed for user \"#{context.username}\": #{ex.message}" }
       end
 
+      def authenticate_id_token(token : String, client_id : String,
+                                expected_nonce : String? = nil) : OAuthUser?
+        claims = @token_verifier.parse_token(token, expected_audience: client_id, expected_nonce: expected_nonce)
+        OAuthUser.new(claims.username, claims.tags, claims.permissions, claims.expires_at, @token_verifier)
+      rescue JWT::PasswordFormatError
+        Log.debug { "id_token is not a JWT token" }
+      rescue ex : JWT::DecodeError
+        Log.debug { "id_token authentication failed: Could not decode token - #{ex.message}" }
+      rescue ex : JWT::VerificationError
+        Log.debug { "id_token authentication failed: Token verification failed - #{ex.message}" }
+      rescue ex : Exception
+        Log.error(exception: ex) { "id_token authentication failed: #{ex.message}" }
+      end
+
       def reload(config : Config) : Nil
         @token_verifier.reload(config.oauth_provider)
       end

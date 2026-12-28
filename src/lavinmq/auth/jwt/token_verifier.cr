@@ -1,4 +1,5 @@
 require "../../config/oauth_provider_config"
+require "crypto/subtle"
 require "./jwt"
 require "./public_keys"
 require "./jwks_fetcher"
@@ -82,9 +83,11 @@ module LavinMQ
           state.fetcher.cleanup
         end
 
-        def parse_token(token : String) : TokenClaim
+        def parse_token(token : String, *, expected_audience : String? = nil,
+                        expected_nonce : String? = nil) : TokenClaim
           state = @state
-          state.parser.parse(verify_token(token, state))
+          state.parser.parse(verify_token(token, state,
+            expected_audience: expected_audience, expected_nonce: expected_nonce))
         end
 
         # Stops the JWKS fetcher and rejects all tokens from now on, e.g. token
@@ -94,11 +97,14 @@ module LavinMQ
           @state.fetcher.cleanup
         end
 
-        def verify_token(token : String) : Token
-          verify_token(token, @state)
+        def verify_token(token : String, *, expected_audience : String? = nil,
+                         expected_nonce : String? = nil) : Token
+          verify_token(token, @state, expected_audience: expected_audience, expected_nonce: expected_nonce)
         end
 
-        private def verify_token(token : String, state : State) : Token
+        private def verify_token(token : String, state : State, *,
+                                 expected_audience : String? = nil,
+                                 expected_nonce : String? = nil) : Token
           raise JWT::VerificationError.new("OAuth authentication is disabled") if @disabled
           prevalidate_token(token)
           # After prevalidation so malformed tokens can't trigger network fetches
@@ -108,7 +114,14 @@ module LavinMQ
           verified_token = state.fetcher.public_keys.decode(token)
           payload = verified_token.payload
           validate_issuer(payload, state.expected_issuer)
-          validate_audience(payload, state.provider) if state.provider.verify_aud?
+          if expected_audience
+            validate_id_token_audience(payload, expected_audience)
+          elsif state.provider.verify_aud?
+            validate_audience(payload, state.provider)
+          end
+          if expected_nonce
+            validate_nonce(payload, expected_nonce)
+          end
           verified_token
         end
 
@@ -167,6 +180,36 @@ module LavinMQ
 
           unless audiences.includes?(expected)
             raise JWT::VerificationError.new("Token audience does not match expected value")
+          end
+        end
+
+        # OIDC Core 1.0 §3.1.3.7: id_token aud must contain client_id, and when
+        # multiple audiences are present, azp must equal client_id.
+        private def validate_id_token_audience(payload : JWT::Payload, client_id : String)
+          aud = payload.aud
+          raise JWT::VerificationError.new("Missing aud claim in id_token") unless aud
+
+          audiences = payload.audiences
+          raise JWT::DecodeError.new("Invalid aud claim format") unless audiences
+
+          unless audiences.includes?(client_id)
+            raise JWT::VerificationError.new("id_token audience does not match client_id")
+          end
+
+          if azp_claim = payload["azp"]?
+            azp = azp_claim.as_s?
+            unless azp && Crypto::Subtle.constant_time_compare(azp, client_id)
+              raise JWT::VerificationError.new("id_token azp does not match client_id")
+            end
+          elsif audiences.size > 1
+            raise JWT::VerificationError.new("id_token azp does not match client_id")
+          end
+        end
+
+        private def validate_nonce(payload : JWT::Payload, expected_nonce : String)
+          nonce = payload["nonce"]?.try(&.as_s?)
+          unless nonce && Crypto::Subtle.constant_time_compare(nonce, expected_nonce)
+            raise JWT::VerificationError.new("id_token nonce mismatch")
           end
         end
       end

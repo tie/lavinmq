@@ -49,6 +49,15 @@ module LavinMQ
           return
         end
 
+        config = Config.instance
+        if config.oauth_mgmt_ui_enabled? && (client_id = config.oauth_client_id) &&
+           !oauth.token_verifier.fetcher.public_keys.empty?
+          if user = authenticate_id_token(oauth, token.value, client_id)
+            context.user = user
+            return
+          end
+        end
+
         # No JWKS keys yet means verification couldn't run; keep the session
         # cookies, the token may still be valid.
         return if oauth.token_verifier.fetcher.public_keys.empty?
@@ -60,6 +69,13 @@ module LavinMQ
       private def authenticate_token(oauth : Auth::OAuthAuthenticator, token, remote_address) : Auth::BaseUser?
         auth_context = Auth::Context.new("", token.to_slice, remote_address)
         user = oauth.authenticate(auth_context)
+        return if user.nil? || user.tags.empty?
+        user
+      end
+
+      private def authenticate_id_token(oauth : Auth::OAuthAuthenticator, token : String,
+                                        client_id : String, expected_nonce : String? = nil) : Auth::OAuthUser?
+        user = oauth.authenticate_id_token(token, client_id, expected_nonce: expected_nonce)
         return if user.nil? || user.tags.empty?
         user
       end
@@ -86,8 +102,9 @@ module LavinMQ
         auth_ep = oidc_config(oauth).authorization_endpoint || raise "OIDC missing authorization_endpoint"
         verifier, challenge = OAuth2::PKCE.generate
         state = Random::Secure.urlsafe_base64(32)
+        nonce = Random::Secure.urlsafe_base64(32)
 
-        set_cookie(context, "oauth_state", "#{state}:#{verifier}",
+        set_cookie(context, "oauth_state", "#{state}:#{verifier}:#{nonce}",
           path: cookie_path, http_only: true, max_age: 5.minutes)
 
         params = ::URI::Params.build do |p|
@@ -98,6 +115,7 @@ module LavinMQ
           p.add "code_challenge", challenge
           p.add "code_challenge_method", "S256"
           p.add "state", state
+          p.add "nonce", nonce
           # Some IdPs (e.g. Auth0) only issue JWT access tokens when an audience is requested
           if audience = config.oauth_audience
             p.add "audience", audience
@@ -119,18 +137,29 @@ module LavinMQ
 
       private def handle_callback(context) : ::HTTP::Server::Context
         oauth = oauth_authenticator || oauth_redirect_error(context, "OAuth not configured")
-        code, code_verifier, client_id = validate_callback(context)
+        code, code_verifier, client_id, expected_nonce = validate_callback(context)
 
         token_ep = oidc_config(oauth).token_endpoint || raise "OIDC missing token_endpoint"
         token_response = OAuth2::TokenExchange.new(token_ep, client_id)
           .exchange(code, build_redirect_uri, code_verifier)
 
-        user = authenticate_token(oauth, token_response.access_token, context.request.remote_address)
+        token = token_response.access_token
+        user = authenticate_token(oauth, token, context.request.remote_address)
+        if user.nil? && expected_nonce && (id_token = token_response.id_token.presence)
+          Log.debug { "access_token did not yield an authorized management user; falling back to OIDC id_token" }
+          token = id_token
+          user = authenticate_id_token(oauth, token, client_id, expected_nonce: expected_nonce)
+        end
         oauth_redirect_error(context, "Token validation failed") if user.nil?
 
-        max_age = token_response.expires_in.try { |e| Math.min(e, 8.hours.total_seconds.to_i64).seconds } || 8.hours
+        max_age = session_max_age(user, token_response.expires_in) ||
+                  oauth_redirect_error(context, "Token has expired")
 
-        set_cookie(context, "oauth_token", token_response.access_token,
+        if token.bytesize > 3800
+          Log.warn { "OAuth session token is #{token.bytesize} bytes; browsers may drop cookies larger than 4096 bytes" }
+        end
+
+        set_cookie(context, "oauth_token", token,
           path: cookie_path, http_only: true, max_age: max_age)
         value = Base64.strict_encode("#{user.name}:")
         set_cookie(context, "m", "|oauth:#{URI.encode_path_segment(value)}",
@@ -157,7 +186,22 @@ module LavinMQ
         context
       end
 
-      private def validate_callback(context) : {String, String, String}
+      private def session_max_age(user : Auth::BaseUser, expires_in : Int64?) : Time::Span?
+        max_secs = 8.hours.total_seconds.to_i64
+        if user.is_a?(Auth::OAuthUser)
+          remaining = user.token_lifetime
+          return if remaining <= Time::Span.zero
+          secs = remaining.total_seconds.ceil.to_i64
+          return secs.clamp(1_i64, max_secs).seconds
+        end
+        if exp = expires_in
+          return if exp <= 0
+          return exp.clamp(1_i64, max_secs).seconds
+        end
+        8.hours
+      end
+
+      private def validate_callback(context) : {String, String, String, String?}
         config = Config.instance
         oauth_redirect_error(context, "OAuth not configured") unless config.oauth_mgmt_ui_enabled?
         client_id = config.oauth_client_id || oauth_redirect_error(context, "OAuth not configured")
@@ -168,13 +212,16 @@ module LavinMQ
         end
 
         cookie_value = context.request.cookies["oauth_state"]?.try(&.value) || oauth_redirect_error(context, "Missing OAuth state")
-        sep = cookie_value.index(':') || oauth_redirect_error(context, "Invalid OAuth state cookie")
-        expected_state = cookie_value[0...sep]
+        parts = cookie_value.split(':', 3)
+        oauth_redirect_error(context, "Invalid OAuth state cookie") if parts.size < 2
+        expected_state = parts[0]
+        code_verifier = parts[1]
+        expected_nonce = parts[2]?.try(&.presence)
         provided_state = context.request.query_params["state"]? || oauth_redirect_error(context, "State mismatch")
         oauth_redirect_error(context, "State mismatch") unless Crypto::Subtle.constant_time_compare(expected_state, provided_state)
         code = context.request.query_params["code"]? || oauth_redirect_error(context, "Missing authorization code")
 
-        {code, cookie_value[sep + 1..], client_id}
+        {code, code_verifier, client_id, expected_nonce}
       end
 
       # SameSite defaults to Lax: the OAuth callback arrives as a top-level
