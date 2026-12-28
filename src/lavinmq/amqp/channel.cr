@@ -746,6 +746,7 @@ module LavinMQ
           notify_has_capacity do
             @global_prefetch_count = frame.prefetch_count
           end
+          consumers.each(&.queue.notify_capacity_changed)
         else
           self.prefetch_count = frame.prefetch_count
         end
@@ -898,7 +899,10 @@ module LavinMQ
           end
           add = consumer ? 0u32 : 1u32
           basic_get_unacked_count = @basic_get_unacked_count.add(add, :relaxed) + add
-          @has_capacity.set(false) if 0 < @global_prefetch_count <= (@unacked.size - basic_get_unacked_count)
+          if 0 < @global_prefetch_count <= (@unacked.size - basic_get_unacked_count)
+            @has_capacity.set(false)
+            consumers.each(&.queue.notify_capacity_changed)
+          end
         end
         tag
       end
@@ -922,23 +926,31 @@ module LavinMQ
         end
       end
 
+      def consumer_unacked_count : Int32
+        Math.max(0, @unacked.size + @recover_pending.get(:relaxed) - @basic_get_unacked_count.get(:relaxed).to_i32)
+      end
+
       def has_capacity? : Bool
         return true if @global_prefetch_count.zero?
-        consumer_unacked = @unacked.size + @recover_pending.get(:relaxed) - @basic_get_unacked_count.get(:relaxed)
-        consumer_unacked < @global_prefetch_count
+        consumer_unacked_count < @global_prefetch_count
       end
 
       # Notify has capcity if no capcity before the block but after
       private def notify_has_capacity(&)
+        changed = false
         @unack_lock.synchronize do
           had_capacity = has_capacity?
           begin
             yield
           ensure
             capacity = has_capacity?
-            @has_capacity.set(capacity) unless capacity == had_capacity
+            if capacity != had_capacity
+              @has_capacity.set(capacity)
+              changed = true
+            end
           end
         end
+        consumers.each(&.queue.notify_capacity_changed) if changed
       end
 
       def cancel_consumer(frame)

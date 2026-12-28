@@ -70,11 +70,13 @@ module LavinMQ
       def flow(active : Bool)
         @flow = active
         @flow_change.set(active)
+        @queue.notify_capacity_changed
       end
 
       def prefetch_count=(prefetch_count : UInt16)
         @prefetch_count = prefetch_count
         @has_capacity.set(@prefetch_count > @unacked.get(:relaxed))
+        @queue.notify_capacity_changed
       end
 
       def unacked
@@ -231,9 +233,13 @@ module LavinMQ
       end
 
       def deliver(msg, sp, redelivered = false, recover = false)
+        saturated = false
         unless @no_ack || recover
           unacked = @unacked.add(1, :relaxed)
-          @has_capacity.set(false) if (unacked + 1) == @prefetch_count
+          if (unacked + 1) == @prefetch_count
+            @has_capacity.set(false)
+            saturated = true
+          end
         end
         delivery_tag = begin
           @channel.next_delivery_tag(@queue, sp, @no_ack, self)
@@ -246,6 +252,7 @@ module LavinMQ
           end
           raise ex
         end
+        @queue.notify_capacity_changed if saturated
         deliver = AMQP::Frame::Basic::Deliver.new(@channel.id, @tag,
           delivery_tag,
           redelivered,
@@ -256,11 +263,13 @@ module LavinMQ
       def ack(sp)
         unacked = @unacked.sub(1, :relaxed)
         @has_capacity.set(true) if unacked == @prefetch_count
+        @queue.notify_capacity_changed
       end
 
       def reject(sp, requeue = false)
         unacked = @unacked.sub(1, :relaxed)
         @has_capacity.set(true) if unacked == @prefetch_count
+        @queue.notify_capacity_changed
       end
 
       def cancel

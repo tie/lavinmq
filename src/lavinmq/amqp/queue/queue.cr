@@ -153,6 +153,116 @@ module LavinMQ::AMQP
       consumers_size.zero?
     end
 
+    record ConsumerCapacity,
+      max_priority : Int32?,
+      available_prefetch : UInt16?,
+      has_eligible_consumer : Bool,
+      queue_empty : Bool
+
+    @capacity_lock = Mutex.new(:unchecked)
+    @capacity_listeners = Array(::Channel(Nil)).new
+    @has_capacity_listeners = Atomic(Bool).new(false)
+
+    def register_capacity_listener : ::Channel(Nil)
+      ch = ::Channel(Nil).new(1)
+      @capacity_lock.synchronize do
+        if closed?
+          ch.close
+        else
+          @capacity_listeners << ch
+          @has_capacity_listeners.set(true, :release)
+        end
+      end
+      ch
+    end
+
+    def unregister_capacity_listener(ch : ::Channel(Nil)) : Nil
+      @capacity_lock.synchronize do
+        @capacity_listeners.delete(ch)
+        @has_capacity_listeners.set(!@capacity_listeners.empty?, :release)
+      end
+      ch.close
+    end
+
+    def notify_capacity_changed : Nil
+      return unless @has_capacity_listeners.get(:relaxed)
+      @capacity_lock.synchronize do
+        @capacity_listeners.each &.try_send?(nil)
+      end
+    end
+
+    # Snapshot of downstream demand eligible to pull from a federated upstream.
+    # Mirrors RabbitMQ's federated queue invariant: pull from upstream only when
+    # the local queue is empty (except streams) and at least one eligible local
+    # consumer (priority >= min_priority, respecting SingleActiveConsumer) can accept.
+    def consumer_capacity(min_priority : Int32, max_prefetch : UInt16) : ConsumerCapacity
+      return ConsumerCapacity.new(nil, nil, false, true) unless state.running?
+      is_stream = self.is_a?(AMQP::Stream)
+      @consumers_lock.synchronize do
+        empty = is_stream || @msg_store.empty?
+        if @single_active_consumer_queue
+          return sac_consumer_capacity(min_priority, max_prefetch, empty)
+        end
+        aggregate_consumer_capacity(min_priority, max_prefetch, empty)
+      end
+    end
+
+    private def sac_consumer_capacity(min_priority : Int32, max_prefetch : UInt16, empty : Bool) : ConsumerCapacity
+      sac = @single_active_consumer
+      if sac.nil? || sac.closed? || sac.priority < min_priority
+        return ConsumerCapacity.new(nil, nil, false, empty)
+      end
+      return ConsumerCapacity.new(nil, nil, true, empty) unless empty && sac.accepts?
+      prefetch = consumer_prefetch_limit(sac, max_prefetch)
+      effective = effective_prefetch(prefetch, max_prefetch)
+      ConsumerCapacity.new(sac.priority, effective, true, empty)
+    end
+
+    private def aggregate_consumer_capacity(min_priority : Int32, max_prefetch : UInt16, empty : Bool) : ConsumerCapacity
+      has_eligible = false
+      max_prio : Int32? = nil
+      total_prefetch = 0_u32
+      unlimited = false
+
+      @consumers.each do |c|
+        next if c.closed? || c.priority < min_priority
+        has_eligible = true
+        unless unlimited
+          if limit = consumer_prefetch_limit(c, max_prefetch)
+            total_prefetch = Math.min(total_prefetch + limit.to_u32, UInt16::MAX.to_u32)
+          else
+            unlimited = true
+          end
+        end
+        next unless c.accepts?
+        max_prio = max_prio ? Math.max(max_prio, c.priority) : c.priority
+      end
+
+      return ConsumerCapacity.new(nil, nil, has_eligible, empty) unless empty && max_prio
+      effective = effective_prefetch(unlimited ? nil : Math.max(1_u16, total_prefetch.to_u16), max_prefetch)
+      ConsumerCapacity.new(max_prio, effective, has_eligible, empty)
+    end
+
+    private def effective_prefetch(limit : UInt16?, max_prefetch : UInt16) : UInt16
+      return max_prefetch if limit.nil?
+      return limit if max_prefetch.zero?
+      Math.min(limit, max_prefetch)
+    end
+
+    # Configured capacity of a consumer (capped by max_prefetch). Using configured
+    # prefetch instead of instantaneous (prefetch - unacked) prevents throughput
+    # collapse to prefetch=1 when a saturated consumer acks its first message,
+    # avoids per-message QoS churn, and guarantees bounded consumers never yield 0.
+    private def consumer_prefetch_limit(c : Client::Channel::Consumer, max_prefetch : UInt16) : UInt16?
+      return unless c.is_a?(AMQP::Consumer)
+      c_cap = c.prefetch_count.zero? ? nil : c.prefetch_count.to_i32
+      g_cap = c.channel.global_prefetch_count.zero? ? nil : c.channel.global_prefetch_count.to_i32
+      limit = c_cap && g_cap ? Math.min(c_cap, g_cap) : (c_cap || g_cap)
+      return unless limit
+      cap = max_prefetch.zero? ? UInt16::MAX.to_i32 : max_prefetch.to_i32
+      Math.max(1, Math.min(limit, cap)).to_u16
+    end
+
     # BasicGet unacked accessors
 
     def basic_get_unacked_push(msg : UnackedMessage) : Nil
@@ -877,6 +987,7 @@ module LavinMQ::AMQP
       return false unless state.running?
       @state.set(QueueState::Paused, :release)
       @paused.set(true)
+      notify_capacity_changed
       @log.debug { "Paused" }
       true
     end
@@ -888,6 +999,7 @@ module LavinMQ::AMQP
       return false unless state.running? || state.paused?
       @state.set(QueueState::Failed, :release)
       @paused.set(true)
+      notify_capacity_changed
       true
     end
 
@@ -955,6 +1067,7 @@ module LavinMQ::AMQP
         true
       end
       return unless resumed
+      notify_capacity_changed
       @log.debug { "Resumed" }
       ensure_expire_fiber
     end
@@ -987,6 +1100,11 @@ module LavinMQ::AMQP
       @message_ttl_change.close
       @paused.close
       @consumers_empty.close
+      @capacity_lock.synchronize do
+        @capacity_listeners.each &.close
+        @capacity_listeners.clear
+        @has_capacity_listeners.set(false, :release)
+      end
       @consumers_lock.synchronize do
         @consumers_closed = true
         @consumers.each &.cancel
@@ -1159,7 +1277,10 @@ module LavinMQ::AMQP
         drop_overflow(dlx_tasks)
       end
       @publish_count.add(1, :relaxed)
-      ensure_consumers_deliver_loops if was_empty
+      if was_empty
+        ensure_consumers_deliver_loops
+        notify_capacity_changed
+      end
 
       # Record activity if message has TTL (needs expiration)
       if settings.message_ttl || msg.properties.expiration
@@ -1526,6 +1647,7 @@ module LavinMQ::AMQP
       @unacked_count.sub(1, :relaxed)
       @unacked_bytesize.sub(sp.bytesize, :relaxed)
       delete_moved(sp)
+      notify_capacity_changed
     end
 
     protected def delete_message(sp : SegmentPosition) : Nil
@@ -1559,6 +1681,7 @@ module LavinMQ::AMQP
           expire_msg(sp, :rejected)
         end
       end
+      notify_capacity_changed
     end
 
     # For a message that is rejected or requeued: if it can't be read the
@@ -1582,6 +1705,7 @@ module LavinMQ::AMQP
       @unacked_count.sub(1, :relaxed)
       @unacked_bytesize.sub(sp.bytesize, :relaxed)
       keep_on_store_error(sp) { redeliver_message(sp, route_to_retry: false) }
+      notify_capacity_changed
     end
 
     private def redeliver_message(sp : SegmentPosition, route_to_retry : Bool)
@@ -1649,6 +1773,7 @@ module LavinMQ::AMQP
         @consumers.size
       end
       consumer.ensure_deliver_loop if active && !@msg_store.empty?
+      notify_capacity_changed
       @log.debug { "Adding consumer (now #{consumers_size})" }
       @vhost.event_tick(EventType::ConsumerAdded)
       true
@@ -1689,10 +1814,13 @@ module LavinMQ::AMQP
       end
       if delete_queue
         delete
-      elsif now_empty
-        # Check if fiber needs to restart for message expiration
-        ensure_expire_fiber
-        release_idle_memory
+      else
+        notify_capacity_changed
+        if now_empty
+          # Check if fiber needs to restart for message expiration
+          ensure_expire_fiber
+          release_idle_memory
+        end
       end
     end
 
